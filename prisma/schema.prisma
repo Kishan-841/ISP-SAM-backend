@@ -309,7 +309,10 @@ model SamLeadDispatch {
 
 model Meeting {
   id                 String       @id @default(uuid()) @db.Uuid
-  accountId          String       @map("account_id") @db.Uuid
+  /// Null for a PROSPECT meeting — a visit to a company that is not (yet) a
+  /// customer in SAM. Exactly one of accountId / prospectCompany is set; the
+  /// API enforces that, see meetings.controller.ts:momTargetSchema.
+  accountId          String?      @map("account_id") @db.Uuid
   scheduledAt        DateTime     @map("scheduled_at") @db.Timestamptz(6)
   heldAt             DateTime?    @map("held_at") @db.Timestamptz(6)
   agenda             String?
@@ -322,13 +325,23 @@ model Meeting {
   gazonParticipants  String?      @map("gazon_participants")
   /// JSON array of {srNo, discussionDescription, actionOwner, planOfAction, closureDate, currentStatus}.
   actionItems        Json?        @map("action_items")
+  /// Typed-in details for a prospect meeting. Company + contact are required
+  /// when there is no accountId; phone/email are optional, though an email is
+  /// needed for the MOM mail to have a recipient.
+  prospectCompany     String? @map("prospect_company")
+  prospectContactName String? @map("prospect_contact_name")
+  prospectPhone       String? @map("prospect_phone")
+  prospectEmail       String? @map("prospect_email")
   createdBy          String       @map("created_by") @db.Uuid
   createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  account Account @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  account Account? @relation(fields: [accountId], references: [id], onDelete: Restrict)
 
   @@index([accountId])
   @@index([scheduledAt])
+  /// Prospect meetings have no account, so the creator is how they reach the
+  /// right SAM's numbers and scoping.
+  @@index([createdBy])
   @@map("meetings")
 }
 

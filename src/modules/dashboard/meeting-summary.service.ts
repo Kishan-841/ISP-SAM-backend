@@ -41,7 +41,8 @@ export type MeetingSummary = {
 };
 
 type HeldMeeting = {
-  accountId: string;
+  /** Null for a prospect meeting — counted as held, never as a customer met. */
+  accountId: string | null;
   heldAt: Date | null;
   momSentAt: Date | null;
   meetingType: 'ONLINE' | 'PHYSICAL';
@@ -106,7 +107,10 @@ export async function computeMeetingSummary({
   const [windowMeetings, trendMeetings] = await Promise.all([
     prisma.meeting.findMany({
       where: {
-        account: { samOwnerId: { in: samIds } },
+        OR: [
+          { account: { samOwnerId: { in: samIds } } },
+          { accountId: null, createdBy: { in: samIds } },
+        ],
         heldAt: { not: null, ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) },
       },
       select: {
@@ -114,12 +118,16 @@ export async function computeMeetingSummary({
         heldAt: true,
         momSentAt: true,
         meetingType: true,
+        createdBy: true,
         account: { select: { samOwnerId: true } },
       },
     }),
     prisma.meeting.findMany({
       where: {
-        account: { samOwnerId: { in: samIds } },
+        OR: [
+          { account: { samOwnerId: { in: samIds } } },
+          { accountId: null, createdBy: { in: samIds } },
+        ],
         heldAt: { not: null, gte: trendStart },
       },
       select: { heldAt: true, meetingType: true },
@@ -129,7 +137,8 @@ export async function computeMeetingSummary({
   // 3. Per-SAM aggregation.
   const bySam = new Map<string, HeldMeeting[]>();
   for (const m of windowMeetings) {
-    const ownerId = m.account.samOwnerId;
+    // Prospect meetings have no account, so the creator is the owner.
+    const ownerId = m.account ? m.account.samOwnerId : m.createdBy;
     if (!ownerId) continue;
     const arr = bySam.get(ownerId) ?? [];
     arr.push({
@@ -145,7 +154,9 @@ export async function computeMeetingSummary({
     const held = bySam.get(s.id) ?? [];
     const online = held.filter((m) => m.meetingType === 'ONLINE').length;
     const offline = held.filter((m) => m.meetingType === 'PHYSICAL').length;
-    const customersMet = new Set(held.map((m) => m.accountId)).size;
+    const customersMet = new Set(
+      held.map((m) => m.accountId).filter((id): id is string => id !== null),
+    ).size;
     return {
       samId: s.id,
       name: s.name,
@@ -169,7 +180,9 @@ export async function computeMeetingSummary({
     held: allWindow.length,
     online: allWindow.filter((m) => m.meetingType === 'ONLINE').length,
     offline: allWindow.filter((m) => m.meetingType === 'PHYSICAL').length,
-    customersMet: new Set(allWindow.map((m) => m.accountId)).size,
+    customersMet: new Set(
+      allWindow.map((m) => m.accountId).filter((id): id is string => id !== null),
+    ).size,
     avgMomTurnaroundHours: avgTurnaroundHours(allWindow),
   };
 

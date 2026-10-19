@@ -382,12 +382,24 @@ export async function sendCrmStatusChangeAlert(input: {
 
 // ─── Event 6: MOM sent to the customer ────────────────────────────────
 
+/**
+ * Who the MOM goes to. An Account satisfies this shape; a prospect meeting
+ * synthesizes one from its typed-in details, where `id` is null (no customer
+ * row exists) and `samOwnerId` is the SAM who logged it.
+ */
+export type MomRecipient = {
+  id: string | null;
+  clientName: string;
+  companyName: string | null;
+  customerCode: string | null;
+  circuitId: string | null;
+  email: string | null;
+  samOwnerId: string | null;
+};
+
 export async function sendMomToCustomer(input: {
   meetingId: string;
-  account: Pick<
-    Account,
-    'id' | 'clientName' | 'companyName' | 'customerCode' | 'circuitId' | 'email' | 'samOwnerId'
-  >;
+  account: MomRecipient;
   meetingScheduledAt: Date;
   meetingHeldAt: Date | null;
   meetingType: MeetingType;

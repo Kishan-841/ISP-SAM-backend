@@ -614,6 +614,9 @@ export async function computeNewBase(
   const firstMomByAccount = new Map<string, Date>();
   const accountsWithAnyMeeting = new Set<string>();
   for (const m of meetings) {
+    // Prospect meetings have no account and never reach this accountId-filtered
+    // query; onboarding efficiency is measured per customer.
+    if (!m.accountId) continue;
     accountsWithAnyMeeting.add(m.accountId);
     const candidate = m.momSentAt ?? m.heldAt ?? m.scheduledAt;
     const existing = firstMomByAccount.get(m.accountId);

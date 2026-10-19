@@ -49,8 +49,52 @@ const momSchema = z.object({
   momContent: z.string().min(1, 'MoM content is required'),
 });
 
+/**
+ * Who the meeting was with: either an existing customer (accountId) or a
+ * prospect typed in by hand. Exactly one — a MOM naming both is ambiguous
+ * about which one the numbers belong to, so it is rejected rather than
+ * silently preferring one.
+ */
+const momTargetSchema = {
+  accountId: z.string().uuid().optional(),
+  prospectCompany: z.string().trim().min(2, 'Prospect company is required').optional(),
+  prospectContactName: z.string().trim().min(2, 'Prospect contact person is required').optional(),
+  prospectPhone: z.string().trim().optional(),
+  prospectEmail: looseEmail.optional(),
+};
+
+type MomTarget = {
+  accountId?: string;
+  prospectCompany?: string;
+  prospectContactName?: string;
+};
+
+function checkMomTarget(data: MomTarget, ctx: z.RefinementCtx) {
+  const hasProspect = !!(data.prospectCompany || data.prospectContactName);
+  if (data.accountId && hasProspect) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Choose either a customer or a prospect, not both',
+    });
+    return;
+  }
+  if (!data.accountId && !hasProspect) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'A customer or prospect company is required',
+    });
+    return;
+  }
+  if (hasProspect && !(data.prospectCompany && data.prospectContactName)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Prospect company and contact person are both required',
+    });
+  }
+}
+
 const sendMomEmailSchema = z.object({
-  accountId: z.string().uuid(),
+  ...momTargetSchema,
   scheduledAt: z.string().refine((s) => !Number.isNaN(Date.parse(s)), 'Invalid date'),
   meetingType: z.enum(['ONLINE', 'PHYSICAL']).default('ONLINE'),
   location: z.string().optional(),
@@ -65,10 +109,10 @@ const sendMomEmailSchema = z.object({
   samDesignation: z.string().optional(),
   samPhone: z.string().optional(),
   testMode: z.boolean().optional().default(false),
-});
+}).superRefine(checkMomTarget);
 
 const previewMomEmailSchema = z.object({
-  accountId: z.string().uuid(),
+  ...momTargetSchema,
   scheduledAt: z.string().refine((s) => !Number.isNaN(Date.parse(s)), 'Invalid date'),
   heldAt: z
     .string()
@@ -83,7 +127,7 @@ const previewMomEmailSchema = z.object({
   subject: z.string().optional(),
   samDesignation: z.string().optional(),
   samPhone: z.string().optional(),
-});
+}).superRefine(checkMomTarget);
 
 const completeMeetingSchema = z.object({
   agenda: z.string().optional(),
@@ -105,6 +149,23 @@ function requireUser(req: AuthedRequest, res: Response): { id: string; role: str
     return null;
   }
   return req.user;
+}
+
+
+/** Pull the typed-in prospect details out of a parsed MOM body, if any. */
+function prospectFrom(data: {
+  prospectCompany?: string;
+  prospectContactName?: string;
+  prospectPhone?: string;
+  prospectEmail?: string;
+}) {
+  if (!data.prospectCompany || !data.prospectContactName) return null;
+  return {
+    prospectCompany: data.prospectCompany,
+    prospectContactName: data.prospectContactName,
+    prospectPhone: data.prospectPhone?.trim() || null,
+    prospectEmail: data.prospectEmail?.trim() || null,
+  };
 }
 
 export const meetingsController = {
@@ -155,10 +216,13 @@ export const meetingsController = {
     const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
     const recentLimit = req.query.recent === 'true' ? 4 : undefined;
     const meetings = await meetingsService.list({ accountId, recentLimit });
-    // SAM scoping: filter to own accounts
+    // SAM scoping: own customers, plus the prospect meetings they logged
+    // themselves (a prospect has no account, so the creator is the owner).
     const filtered =
       user.role === 'SAM'
-        ? meetings.filter((m) => m.account.samOwnerId === user.id)
+        ? meetings.filter((m) =>
+            m.account ? m.account.samOwnerId === user.id : m.createdBy === user.id,
+          )
         : meetings;
     res.json({ meetings: filtered });
   },
@@ -171,7 +235,10 @@ export const meetingsController = {
       res.status(404).json({ error: 'Meeting not found' });
       return;
     }
-    if (user.role === 'SAM' && meeting.account.samOwner?.id !== user.id) {
+    const ownedByRequester = meeting.account
+      ? meeting.account.samOwner?.id === user.id
+      : meeting.createdBy === user.id;
+    if (user.role === 'SAM' && !ownedByRequester) {
       res.status(404).json({ error: 'Meeting not found' });
       return;
     }
@@ -213,7 +280,9 @@ export const meetingsController = {
     }
     try {
       const result = await meetingsService.previewMomEmail({
-        accountId: parse.data.accountId,
+        accountId: parse.data.accountId ?? null,
+        prospect: prospectFrom(parse.data),
+        performedByUserId: user.id,
         scheduledAt: new Date(parse.data.scheduledAt),
         heldAt: parse.data.heldAt ? new Date(parse.data.heldAt) : null,
         meetingType: parse.data.meetingType,
@@ -256,8 +325,10 @@ export const meetingsController = {
       return;
     }
     try {
+      const prospect = prospectFrom(parse.data);
       const result = await meetingsService.sendMomEmail({
-        accountId: parse.data.accountId,
+        accountId: parse.data.accountId ?? null,
+        prospect,
         scheduledAt: new Date(parse.data.scheduledAt),
         meetingType: parse.data.meetingType,
         location:

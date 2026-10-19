@@ -163,12 +163,20 @@ export async function computeTeamPerformance({
       },
     }),
     prisma.meeting.findMany({
-      where: { account: { samOwnerId: { in: samIds } } },
+      // Customer meetings reach the SAM through the account; prospect
+      // meetings have no account, so the creator is the owner.
+      where: {
+        OR: [
+          { account: { samOwnerId: { in: samIds } } },
+          { accountId: null, createdBy: { in: samIds } },
+        ],
+      },
       select: {
         accountId: true,
         heldAt: true,
         momSentAt: true,
         meetingType: true,
+        createdBy: true,
         account: { select: { samOwnerId: true } },
       },
     }),
@@ -194,7 +202,7 @@ export async function computeTeamPerformance({
 
   const meetingsBySam = new Map<string, typeof meetings>();
   for (const m of meetings) {
-    const ownerId = m.account.samOwnerId;
+    const ownerId = m.account ? m.account.samOwnerId : m.createdBy;
     if (!ownerId) continue;
     const arr = meetingsBySam.get(ownerId) ?? [];
     arr.push(m);
@@ -271,7 +279,11 @@ export async function computeTeamPerformance({
     ).length;
 
     // Customers without ANY meeting at all (a hard SAM-failure signal).
-    const accountsWithMeeting = new Set(samMeetings.map((m) => m.accountId));
+    // Coverage counts customers, so prospect meetings are excluded here even
+  // though they do count towards momsSent / the MOM SLA below.
+  const accountsWithMeeting = new Set(
+    samMeetings.map((m) => m.accountId).filter((id): id is string => id !== null),
+  );
     const customersWithoutMeeting = activeAccounts.filter(
       (a) => !accountsWithMeeting.has(a.id),
     ).length;
@@ -358,6 +370,7 @@ export async function computeTeamPerformance({
   // Customers without a meeting in the last 30 days — fresh hot-spot list.
   const recentMeetingByAccount = new Map<string, number>();
   for (const m of meetings) {
+    if (!m.accountId) continue; // prospect meeting — not a customer visit
     const t = m.heldAt ? new Date(m.heldAt).getTime() : 0;
     if (t > 0) {
       const prev = recentMeetingByAccount.get(m.accountId) ?? 0;
@@ -530,7 +543,8 @@ export type SamDetail = {
   upcomingMeetings: Array<{
     id: string;
     scheduledAt: string;
-    customer: { id: string; clientName: string; companyName: string | null };
+    /** id is null for a prospect meeting — nothing to link to. */
+    customer: { id: string | null; clientName: string; companyName: string | null };
   }>;
   recentMeetings: Array<{
     id: string;
@@ -539,7 +553,8 @@ export type SamDetail = {
     momSentAt: string | null;
     /** True if heldAt set but no MOM sent within 48h. Drives the warn tone. */
     momOverdue: boolean;
-    customer: { id: string; clientName: string; companyName: string | null };
+    /** id is null for a prospect meeting — nothing to link to. */
+    customer: { id: string | null; clientName: string; companyName: string | null };
   }>;
   activityTimeline: Array<{
     type:
@@ -551,7 +566,7 @@ export type SamDetail = {
       | 'CUSTOMER_ASSIGNED';
     timestamp: string;
     summary: string;
-    customer: { id: string; clientName: string; companyName: string | null } | null;
+    customer: { id: string | null; clientName: string; companyName: string | null } | null;
   }>;
   riskPulse: {
     probableChurnCount: number;
@@ -677,7 +692,10 @@ export async function computeSamDetail({
     }),
     prisma.meeting.findMany({
       where: {
-        account: { samOwnerId: { in: scopeIds } },
+        OR: [
+          { account: { samOwnerId: { in: scopeIds } } },
+          { accountId: null, createdBy: { in: scopeIds } },
+        ],
         ...(range
           ? { scheduledAt: { gte: range.start, lte: range.end } }
           : {}),
@@ -689,6 +707,8 @@ export async function computeSamDetail({
         heldAt: true,
         momSentAt: true,
         meetingType: true,
+        createdBy: true,
+        prospectCompany: true,
         account: {
           select: { samOwnerId: true, clientName: true, companyName: true },
         },
@@ -702,7 +722,7 @@ export async function computeSamDetail({
   const aggregateFor = (forSamId: string) => {
     const samAccounts = accounts.filter((a) => a.samOwnerId === forSamId);
     const samChanges = changes.filter((c) => c.account.samOwnerId === forSamId);
-    const samMeetings = meetings.filter((m) => m.account.samOwnerId === forSamId);
+    const samMeetings = meetings.filter((m) => meetingOwnerId(m) === forSamId);
     return rollUpSam(samAccounts, samChanges, samMeetings);
   };
 
@@ -712,7 +732,7 @@ export async function computeSamDetail({
 
   // 5. Meetings split: upcoming (scheduled in next 7d, not yet held), recent
   //    (held in past 7d). Both quarter-bounded if a quarter is selected.
-  const samMeetingsAll = meetings.filter((m) => m.account.samOwnerId === sam.id);
+  const samMeetingsAll = meetings.filter((m) => meetingOwnerId(m) === sam.id);
   const nowMs = now.getTime();
   const upcoming = samMeetingsAll
     .filter((m) => !m.heldAt && m.scheduledAt.getTime() > nowMs - 60_000) // tolerate clock skew
@@ -721,11 +741,7 @@ export async function computeSamDetail({
     .map((m) => ({
       id: m.id,
       scheduledAt: m.scheduledAt.toISOString(),
-      customer: {
-        id: m.accountId,
-        clientName: m.account.clientName,
-        companyName: m.account.companyName,
-      },
+      customer: meetingParty(m),
     }));
   const recent = samMeetingsAll
     .filter(
@@ -742,11 +758,7 @@ export async function computeSamDetail({
         m.heldAt !== null &&
         m.momSentAt === null &&
         nowMs - m.heldAt.getTime() > FORTY_EIGHT_HOURS_MS,
-      customer: {
-        id: m.accountId,
-        clientName: m.account.clientName,
-        companyName: m.account.companyName,
-      },
+      customer: meetingParty(m),
     }));
 
   // 6. Risk pulse — point-in-time, this SAM only.
@@ -766,7 +778,7 @@ export async function computeSamDetail({
       a.contractStatus === 'DISCONNECTING',
   );
   const accountsWithAnyMeeting = new Set(
-    samMeetingsAll.map((m) => m.accountId),
+    samMeetingsAll.map((m) => m.accountId).filter((id): id is string => id !== null),
   );
   const customersWithoutMeeting = activeAccounts.filter(
     (a) => !accountsWithAnyMeeting.has(a.id),
@@ -829,24 +841,16 @@ export async function computeSamDetail({
       timeline.push({
         type: 'MEETING_HELD',
         timestamp: m.heldAt.toISOString(),
-        summary: `Meeting held with ${m.account.companyName || m.account.clientName}`,
-        customer: {
-          id: m.accountId,
-          clientName: m.account.clientName,
-          companyName: m.account.companyName,
-        },
+        summary: `Meeting held with ${meetingParty(m).companyName}`,
+        customer: meetingParty(m),
       });
     }
     if (m.momSentAt && m.momSentAt.getTime() >= timelineCutoff) {
       timeline.push({
         type: 'MOM_SENT',
         timestamp: m.momSentAt.toISOString(),
-        summary: `MOM sent to ${m.account.companyName || m.account.clientName}`,
-        customer: {
-          id: m.accountId,
-          clientName: m.account.clientName,
-          companyName: m.account.companyName,
-        },
+        summary: `MOM sent to ${meetingParty(m).companyName}`,
+        customer: meetingParty(m),
       });
     }
   }
@@ -979,6 +983,34 @@ type RolledRow = {
   reliabilityScore: number;
 };
 
+/**
+ * Which SAM a meeting belongs to: the customer's owner, or — for a prospect
+ * meeting, which has no customer — whoever logged it.
+ */
+/**
+ * Who a meeting was with, for the drill-down lists. A prospect meeting has no
+ * customer row, so the typed-in company stands in and the id is null — the UI
+ * then shows the name without linking anywhere.
+ */
+function meetingParty(m: {
+  accountId: string | null;
+  prospectCompany?: string | null;
+  account: { clientName: string; companyName: string | null } | null;
+}): { id: string | null; clientName: string; companyName: string | null } {
+  if (m.account) {
+    return { id: m.accountId, clientName: m.account.clientName, companyName: m.account.companyName };
+  }
+  const name = m.prospectCompany ?? 'Prospect';
+  return { id: null, clientName: name, companyName: name };
+}
+
+function meetingOwnerId(m: {
+  account: { samOwnerId: string | null } | null;
+  createdBy: string;
+}): string | null {
+  return m.account ? m.account.samOwnerId : m.createdBy;
+}
+
 function rollUpSam(
   samAccounts: Array<{
     id: string;
@@ -995,7 +1027,8 @@ function rollUpSam(
     crmStatus: string | null;
   }>,
   samMeetings: Array<{
-    accountId: string;
+    /** Null for a prospect meeting — counts towards MOM discipline, not coverage. */
+    accountId: string | null;
     heldAt: Date | null;
     momSentAt: Date | null;
     meetingType?: 'ONLINE' | 'PHYSICAL';

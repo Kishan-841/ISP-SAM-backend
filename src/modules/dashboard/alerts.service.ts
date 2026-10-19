@@ -90,7 +90,9 @@ export async function computeAlerts({
   // Meetings held but missing MOM — total across scope.
   let momsPending = 0;
   for (const m of meetings) {
-    if (m.heldAt) {
+    // accountId is nullable for prospect meetings, which this accountId-filtered
+    // query never returns — these alerts are per-customer by definition.
+    if (m.accountId && m.heldAt) {
       const t = new Date(m.heldAt).getTime();
       const prev = lastMeetingByAccount.get(m.accountId) ?? 0;
       if (t > prev) lastMeetingByAccount.set(m.accountId, t);

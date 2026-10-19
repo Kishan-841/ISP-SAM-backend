@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../prisma.js';
-import { sendMomToCustomer } from '../../services/email/notifications.service.js';
+import { sendMomToCustomer, type MomRecipient } from '../../services/email/notifications.service.js';
 import { buildMomToCustomerEmail } from '../../services/email/templates/mom-to-customer.js';
 
 function parseParticipantsJson(
@@ -21,6 +21,59 @@ function parseParticipantsJson(
   } catch {
     return [];
   }
+}
+
+/** Typed-in details for a meeting with a company that is not a customer. */
+export type ProspectDetails = {
+  prospectCompany: string;
+  prospectContactName: string;
+  prospectPhone: string | null;
+  prospectEmail: string | null;
+};
+
+/**
+ * The customer-shaped object the MOM email layer expects, built from a
+ * prospect's typed-in details. There is no Account row, so `id` is null and
+ * the creating SAM stands in as the owner — that drives the From address and
+ * the CC to their SAM Head.
+ */
+function prospectAsRecipient(
+  prospect: ProspectDetails,
+  createdByUserId: string,
+): MomRecipient {
+  return {
+    id: null,
+    clientName: prospect.prospectContactName,
+    companyName: prospect.prospectCompany,
+    customerCode: null,
+    circuitId: null,
+    email: prospect.prospectEmail,
+    samOwnerId: createdByUserId,
+  };
+}
+
+/**
+ * Recipient for a meeting that is already in the database — its customer if
+ * it has one, otherwise the prospect details stored on the row.
+ */
+function recipientForMeeting(meeting: {
+  accountId: string | null;
+  createdBy: string;
+  prospectCompany: string | null;
+  prospectContactName: string | null;
+  prospectEmail: string | null;
+  account: MomRecipient | null;
+}): MomRecipient {
+  if (meeting.account) return meeting.account;
+  return prospectAsRecipient(
+    {
+      prospectCompany: meeting.prospectCompany ?? 'Prospect',
+      prospectContactName: meeting.prospectContactName ?? '',
+      prospectPhone: null,
+      prospectEmail: meeting.prospectEmail,
+    },
+    meeting.createdBy,
+  );
 }
 
 export type ActionItem = {
@@ -58,7 +111,9 @@ export type SubmitMomInput = {
 };
 
 export type SendMomEmailInput = {
-  accountId: string;
+  /** Null for a prospect MOM — `prospect` carries the typed-in details instead. */
+  accountId: string | null;
+  prospect: ProspectDetails | null;
   scheduledAt: Date;
   meetingType: 'ONLINE' | 'PHYSICAL';
   location: string | null;
@@ -98,7 +153,9 @@ export type CompleteMeetingInput = {
 };
 
 export type PreviewMomEmailInput = {
-  accountId: string;
+  accountId: string | null;
+  prospect: ProspectDetails | null;
+  performedByUserId: string;
   scheduledAt: Date;
   heldAt: Date | null;
   meetingType: 'ONLINE' | 'PHYSICAL';
@@ -217,11 +274,14 @@ export const meetingsService = {
         where: { id: input.meetingId },
         data: { heldAt: input.heldAt },
       });
-      // Maintain Account.lastMeetingDate denorm.
-      await tx.account.update({
-        where: { id: meeting.accountId },
-        data: { lastMeetingDate: input.heldAt },
-      });
+      // Maintain Account.lastMeetingDate denorm. Prospect meetings have no
+      // customer row to denorm onto.
+      if (meeting.accountId) {
+        await tx.account.update({
+          where: { id: meeting.accountId },
+          data: { lastMeetingDate: input.heldAt },
+        });
+      }
       await tx.auditLog.create({
         data: {
           entityType: 'Meeting',
@@ -241,18 +301,29 @@ export const meetingsService = {
    * so the SAM can paste it into their own Outlook compose window.
    */
   async previewMomEmail(input: PreviewMomEmailInput) {
-    const account = await prisma.account.findUnique({
-      where: { id: input.accountId },
-      select: {
-        id: true,
-        clientName: true,
-        companyName: true,
-        customerCode: true,
-        circuitId: true,
-        samOwnerId: true,
-      },
-    });
-    if (!account) throw new Error('Account not found');
+    let account: Pick<
+      MomRecipient,
+      'clientName' | 'companyName' | 'customerCode' | 'circuitId' | 'samOwnerId'
+    >;
+    if (input.accountId) {
+      const found = await prisma.account.findUnique({
+        where: { id: input.accountId },
+        select: {
+          id: true,
+          clientName: true,
+          companyName: true,
+          customerCode: true,
+          circuitId: true,
+          samOwnerId: true,
+        },
+      });
+      if (!found) throw new Error('Account not found');
+      account = found;
+    } else if (input.prospect) {
+      account = prospectAsRecipient(input.prospect, input.performedByUserId);
+    } else {
+      throw new Error('A customer or prospect is required');
+    }
 
     const owningSam = account.samOwnerId
       ? await prisma.user.findUnique({
@@ -279,25 +350,39 @@ export const meetingsService = {
   },
 
   async sendMomEmail(input: SendMomEmailInput) {
-    const account = await prisma.account.findUnique({
-      where: { id: input.accountId },
-      select: {
-        id: true,
-        clientName: true,
-        companyName: true,
-        customerCode: true,
-        circuitId: true,
-        email: true,
-        samOwnerId: true,
-      },
-    });
-    if (!account) throw new Error('Account not found');
+    // A prospect MOM has no Account row — the recipient is built from the
+    // details the SAM typed in, and no customer denorms get touched.
+    let recipient: MomRecipient;
+    if (input.accountId) {
+      const account = await prisma.account.findUnique({
+        where: { id: input.accountId },
+        select: {
+          id: true,
+          clientName: true,
+          companyName: true,
+          customerCode: true,
+          circuitId: true,
+          email: true,
+          samOwnerId: true,
+        },
+      });
+      if (!account) throw new Error('Account not found');
+      recipient = account;
+    } else if (input.prospect) {
+      recipient = prospectAsRecipient(input.prospect, input.performedByUserId);
+    } else {
+      throw new Error('A customer or prospect is required');
+    }
 
     const now = new Date();
     const meeting = await prisma.$transaction(async (tx) => {
       const m = await tx.meeting.create({
         data: {
           accountId: input.accountId,
+          prospectCompany: input.prospect?.prospectCompany ?? null,
+          prospectContactName: input.prospect?.prospectContactName ?? null,
+          prospectPhone: input.prospect?.prospectPhone ?? null,
+          prospectEmail: input.prospect?.prospectEmail ?? null,
           scheduledAt: input.scheduledAt,
           heldAt: input.scheduledAt,
           momContent: input.momContent,
@@ -313,10 +398,12 @@ export const meetingsService = {
           createdBy: input.performedByUserId,
         },
       });
-      await tx.account.update({
-        where: { id: input.accountId },
-        data: { lastMeetingDate: input.scheduledAt, lastMomDate: now },
-      });
+      if (input.accountId) {
+        await tx.account.update({
+          where: { id: input.accountId },
+          data: { lastMeetingDate: input.scheduledAt, lastMomDate: now },
+        });
+      }
       await tx.auditLog.createMany({
         data: [
           {
@@ -326,6 +413,7 @@ export const meetingsService = {
             performedBy: input.performedByUserId,
             payload: {
               accountId: input.accountId,
+              prospectCompany: input.prospect?.prospectCompany ?? null,
               scheduledAt: input.scheduledAt.toISOString(),
               meetingType: input.meetingType,
               actionItemsCount: input.actionItems?.length ?? 0,
@@ -370,7 +458,7 @@ export const meetingsService = {
 
     const emailResult = await sendMomToCustomer({
       meetingId: meeting.id,
-      account,
+      account: recipient,
       meetingScheduledAt: meeting.scheduledAt,
       meetingHeldAt: meeting.heldAt,
       meetingType: meeting.meetingType,
@@ -432,10 +520,12 @@ export const meetingsService = {
           momSentAt: now,
         },
       });
-      await tx.account.update({
-        where: { id: m.accountId },
-        data: { lastMeetingDate: heldAt, lastMomDate: now },
-      });
+      if (m.accountId) {
+        await tx.account.update({
+          where: { id: m.accountId },
+          data: { lastMeetingDate: heldAt, lastMomDate: now },
+        });
+      }
       const auditRows: Prisma.AuditLogCreateManyInput[] = [];
       if (!existing.heldAt) {
         auditRows.push({
@@ -476,7 +566,7 @@ export const meetingsService = {
 
     const emailResult = await sendMomToCustomer({
       meetingId: meeting.id,
-      account: existing.account,
+      account: recipientForMeeting(existing),
       meetingScheduledAt: meeting.scheduledAt,
       meetingHeldAt: meeting.heldAt,
       meetingType: meeting.meetingType,
@@ -537,24 +627,28 @@ export const meetingsService = {
       await tx.meeting.delete({ where: { id: existing.id } });
 
       // Recompute the account denorms from the remaining meetings, since the
-      // deleted row may have been the most recent meeting / MoM.
-      const recentMeeting = await tx.meeting.findFirst({
-        where: { accountId: existing.accountId, heldAt: { not: null } },
-        orderBy: { heldAt: 'desc' },
-        select: { heldAt: true },
-      });
-      const recentMom = await tx.meeting.findFirst({
-        where: { accountId: existing.accountId, momSentAt: { not: null } },
-        orderBy: { momSentAt: 'desc' },
-        select: { momSentAt: true },
-      });
-      await tx.account.update({
-        where: { id: existing.accountId },
-        data: {
-          lastMeetingDate: recentMeeting?.heldAt ?? null,
-          lastMomDate: recentMom?.momSentAt ?? null,
-        },
-      });
+      // deleted row may have been the most recent meeting / MoM. A prospect
+      // meeting never fed those denorms, so there is nothing to recompute.
+      if (existing.accountId) {
+        const accountId = existing.accountId;
+        const recentMeeting = await tx.meeting.findFirst({
+          where: { accountId, heldAt: { not: null } },
+          orderBy: { heldAt: 'desc' },
+          select: { heldAt: true },
+        });
+        const recentMom = await tx.meeting.findFirst({
+          where: { accountId, momSentAt: { not: null } },
+          orderBy: { momSentAt: 'desc' },
+          select: { momSentAt: true },
+        });
+        await tx.account.update({
+          where: { id: accountId },
+          data: {
+            lastMeetingDate: recentMeeting?.heldAt ?? null,
+            lastMomDate: recentMom?.momSentAt ?? null,
+          },
+        });
+      }
       return snapshot;
     });
   },
@@ -568,10 +662,12 @@ export const meetingsService = {
           momSentAt: input.sentAt,
         },
       });
-      await tx.account.update({
-        where: { id: m.accountId },
-        data: { lastMomDate: input.sentAt },
-      });
+      if (m.accountId) {
+        await tx.account.update({
+          where: { id: m.accountId },
+          data: { lastMomDate: input.sentAt },
+        });
+      }
       await tx.auditLog.create({
         data: {
           entityType: 'Meeting',
@@ -587,7 +683,7 @@ export const meetingsService = {
     // Fire the customer email best-effort, OUTSIDE the transaction. Failure
     // doesn't roll back — the MOM is still recorded. Outcome is audited
     // separately via NOTIFY_MOM_TO_CUSTOMER.
-    const account = await prisma.account.findUnique({
+    const account = meeting.accountId === null ? null : await prisma.account.findUnique({
       where: { id: meeting.accountId },
       select: {
         id: true,

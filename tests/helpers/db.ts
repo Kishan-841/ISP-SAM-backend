@@ -8,6 +8,9 @@ export async function resetDb() {
   await prisma.commercialChange.deleteMany();
   await prisma.meeting.deleteMany();
   await prisma.account.deleteMany();
+  await prisma.samLeadDispatch.deleteMany();
+  await prisma.mspLeadDispatch.deleteMany();
+  await prisma.syncCursor.deleteMany();
   await prisma.user.deleteMany();
 }
 

@@ -85,55 +85,55 @@ enum MeetingType {
 }
 
 model Account {
-  id              String         @id @default(uuid()) @db.Uuid
-  clientName      String         @map("client_name")
-  kittyType       KittyType      @map("kitty_type")
-  samOwnerId      String?        @map("sam_owner_id") @db.Uuid
-  samOwner        User?          @relation("SamOwner", fields: [samOwnerId], references: [id], onDelete: SetNull)
-  currentArc      Decimal        @map("current_arc") @db.Decimal(12, 2)
-  contractStatus  ContractStatus @map("contract_status")
+  id                String         @id @default(uuid()) @db.Uuid
+  clientName        String         @map("client_name")
+  kittyType         KittyType      @map("kitty_type")
+  samOwnerId        String?        @map("sam_owner_id") @db.Uuid
+  samOwner          User?          @relation("SamOwner", fields: [samOwnerId], references: [id], onDelete: SetNull)
+  currentArc        Decimal        @map("current_arc") @db.Decimal(12, 2)
+  contractStatus    ContractStatus @map("contract_status")
   /// Maintained by Phase 3 meetings.service.ts on MOM-send / meeting-create.
-  lastMomDate     DateTime?      @map("last_mom_date") @db.Date
+  lastMomDate       DateTime?      @map("last_mom_date") @db.Date
   /// Maintained by Phase 3 meetings.service.ts on meeting-create.
-  lastMeetingDate DateTime?      @map("last_meeting_date") @db.Date
-  onboardingDate  DateTime       @map("onboarding_date") @db.Date
-  externalCrmId   String?        @unique @map("external_crm_id")
-  companyName     String?         @map("company_name")
-  email           String?        @map("email")
-  mobileNumber    String?         @map("mobile_number")
-  leadId          String?         @unique @map("lead_id")
-  currentPlan     String?         @map("current_plan")
-  metadata        Json?
-  customerCode       String?  @unique @map("customer_code")
-  circuitId          String?  @unique @map("circuit_id")
-  bandwidthMbps      Int?     @map("bandwidth_mbps")
+  lastMeetingDate   DateTime?      @map("last_meeting_date") @db.Date
+  onboardingDate    DateTime       @map("onboarding_date") @db.Date
+  externalCrmId     String?        @unique @map("external_crm_id")
+  companyName       String?        @map("company_name")
+  email             String?        @map("email")
+  mobileNumber      String?        @map("mobile_number")
+  leadId            String?        @unique @map("lead_id")
+  currentPlan       String?        @map("current_plan")
+  metadata          Json?
+  customerCode      String?        @unique @map("customer_code")
+  circuitId         String?        @unique @map("circuit_id")
+  bandwidthMbps     Int?           @map("bandwidth_mbps")
   /// Free-form installation/service address. Populated by Excel import or
   /// edited in-app. Single textarea on the UI — no structured fields.
-  address            String?
+  address           String?
   /// City of the service address. Sent by the CRM on customer.activated and
   /// editable in-app. Separate from `address` (a free-form textarea) so it
   /// survives an address edit and can be filtered on.
-  city               String?
+  city              String?
   /// GSTIN — e.g. "27AAIFD5398J1ZV". 15-char Indian tax ID. Not unique:
   /// multiple sites of the same business share one GST.
-  gstNumber          String?  @map("gst_number")
+  gstNumber         String?        @map("gst_number")
   /// Primary IT/operations contact at the customer (free-form text, may
   /// include role prefix + multiple names separated by newlines).
-  contactPersonName  String?  @map("contact_person_name")
+  contactPersonName String?        @map("contact_person_name")
   /// Business segmentation, e.g. "IT", "Developers", "Manufacturing".
-  industryType       String?  @map("industry_type")
+  industryType      String?        @map("industry_type")
   /// Geographic / network zone, e.g. "Mundhwa", "Undri".
-  circle             String?
+  circle            String?
   /// Internal Gazon Account Manager — distinct from `samOwnerId`. Free-form
   /// because the CRM side doesn't share a user table with SAM yet.
-  accountManager     String?  @map("account_manager")
+  accountManager    String?        @map("account_manager")
   /// Internal slug / username for the customer connection, e.g. "dwl_undri".
-  userName           String?  @map("user_name")
+  userName          String?        @map("user_name")
   /// Comma-separated list of assigned IPs (free text — we don't model them
   /// individually). Kept verbatim from the operator's spreadsheet.
-  ipDetails          String?  @map("ip_details")
-  startOfPeriodArc   Decimal? @map("start_of_period_arc") @db.Decimal(12, 2)
-  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  ipDetails         String?        @map("ip_details")
+  startOfPeriodArc  Decimal?       @map("start_of_period_arc") @db.Decimal(12, 2)
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
 
   commercialChanges CommercialChange[]
   meetings          Meeting[]
@@ -162,56 +162,56 @@ model CommercialChange {
   poFilePublicId         String?              @map("po_file_public_id")
   accountsNotifiedDate   DateTime?            @map("accounts_notified_date") @db.Timestamptz(6)
   createdBy              String               @map("created_by") @db.Uuid
-  reason              String?
-  oldBandwidthMbps    Int?     @map("old_bandwidth_mbps")
-  newBandwidthMbps    Int?     @map("new_bandwidth_mbps")
+  reason                 String?
+  oldBandwidthMbps       Int?                 @map("old_bandwidth_mbps")
+  newBandwidthMbps       Int?                 @map("new_bandwidth_mbps")
   /// Date SAM received the customer's email approving the change. Optional
   /// in the DB so legacy rows stay valid; the form requires it for new
   /// commits and the value is forwarded to the CRM service-order.
-  mailReceivedDate    DateTime? @map("mail_received_date") @db.Date
+  mailReceivedDate       DateTime?            @map("mail_received_date") @db.Date
 
   // CRM service-order linkage. Populated after we POST /api/service-orders
   // on the CRM. Empty when the SAM-side row was created before the CRM
   // bridge existed, or when the CRM call failed and we kept the row local.
-  crmServiceOrderId          String?   @unique @map("crm_service_order_id")
-  crmOrderNumber             String?   @unique @map("crm_order_number")
+  crmServiceOrderId  String?   @unique @map("crm_service_order_id")
+  crmOrderNumber     String?   @unique @map("crm_order_number")
   /// CRM enum value (PENDING_DOCS_REVIEW / PENDING_NOC / ... / COMPLETED).
   /// Stored as a free String so SAM doesn't need a migration each time
   /// the CRM workflow gains a new state.
-  crmStatus                  String?   @map("crm_status")
-  crmStatusUpdatedAt         DateTime? @map("crm_status_updated_at") @db.Timestamptz(6)
+  crmStatus          String?   @map("crm_status")
+  crmStatusUpdatedAt DateTime? @map("crm_status_updated_at") @db.Timestamptz(6)
   /// Set during the PENDING_SAM_ACTIVATION → PENDING_ACCOUNTS transition
   /// once the SAM operator collects the billing-start date from the customer.
-  activationDate             DateTime? @map("activation_date") @db.Date
+  activationDate     DateTime? @map("activation_date") @db.Date
   /// Set ONCE when this change is mirrored onto the account row
   /// (current_mrr / bandwidth / contract_status). Used as the idempotency
   /// marker so a re-fetch after COMPLETED doesn't double-apply.
-  accountAppliedAt           DateTime? @map("account_applied_at") @db.Timestamptz(6)
+  accountAppliedAt   DateTime? @map("account_applied_at") @db.Timestamptz(6)
 
   // Disconnection-specific fields. Populated only when changeType=DISCONNECTION.
-  disconnectionCategoryId    String?   @map("disconnection_category_id")
-  disconnectionSubCategoryId String?   @map("disconnection_sub_category_id")
-  disconnectionReason        String?   @map("disconnection_reason")
+  disconnectionCategoryId    String? @map("disconnection_category_id")
+  disconnectionSubCategoryId String? @map("disconnection_sub_category_id")
+  disconnectionReason        String? @map("disconnection_reason")
 
   // ── Quick-disconnect workflow (DISCONNECTION rows only) ───────────────
   // SAM raises a request flagged QUICK to skip the 21-day retention. CRM
   // Admin must APPROVE before the customer is moved to DISCONNECTING.
   /// 'NORMAL' (default) or 'QUICK'. NULL for non-disconnection rows.
-  disconnectionMode          String?   @map("disconnection_mode")
+  disconnectionMode      String?   @map("disconnection_mode")
   /// SAM's requested time-to-terminate after CRM approval. 1..15 days.
-  quickRequestedDays         Int?      @map("quick_requested_days")
+  quickRequestedDays     Int?      @map("quick_requested_days")
   /// Mandatory free-text justification SAM provides when raising a QUICK
   /// request. Shown to CRM Admin verbatim on the approval queue.
-  quickApprovalReason        String?   @map("quick_approval_reason")
+  quickApprovalReason    String?   @map("quick_approval_reason")
   /// 'APPROVED' | 'REJECTED' | NULL (pending). Stamped by the CRM webhook
   /// when the admin decides.
-  quickApprovalDecision      String?   @map("quick_approval_decision")
-  quickApprovalDecidedAt     DateTime? @map("quick_approval_decided_at") @db.Timestamptz(6)
+  quickApprovalDecision  String?   @map("quick_approval_decision")
+  quickApprovalDecidedAt DateTime? @map("quick_approval_decided_at") @db.Timestamptz(6)
   /// Free-string CRM-side identifier (email or user id) — we don't share
   /// a user table with CRM so we don't try to FK.
-  quickApprovalDecidedBy     String?   @map("quick_approval_decided_by")
+  quickApprovalDecidedBy String?   @map("quick_approval_decided_by")
   /// Optional on APPROVE, mandatory on REJECT — surfaces back to SAM.
-  quickApprovalNote          String?   @map("quick_approval_note")
+  quickApprovalNote      String?   @map("quick_approval_note")
 
   // ── Probable-churn retention workflow (DISCONNECTION rows only) ───────
   // Day 0 (commit)  → retentionPromptDueAt = effectiveDate + 21d
@@ -220,40 +220,40 @@ model CommercialChange {
   // PROCEED only    → scheduledTerminationAt = retentionDecidedAt + 10d
   // scheduledTerminationAt → lazy sweep terminates the account
   /// When the SAM should be prompted for retain/proceed. NULL on non-disconnection rows.
-  retentionPromptDueAt    DateTime?         @map("retention_prompt_due_at") @db.Date
+  retentionPromptDueAt   DateTime?          @map("retention_prompt_due_at") @db.Date
   /// SAM's day-21 answer. NULL until decided.
-  retentionDecision       RetentionDecision? @map("retention_decision")
+  retentionDecision      RetentionDecision? @map("retention_decision")
   /// When the decision was made.
-  retentionDecidedAt      DateTime?         @map("retention_decided_at") @db.Timestamptz(6)
+  retentionDecidedAt     DateTime?          @map("retention_decided_at") @db.Timestamptz(6)
   /// Date the account is to be fully terminated (PROCEED only).
-  scheduledTerminationAt  DateTime?         @map("scheduled_termination_at") @db.Date
+  scheduledTerminationAt DateTime?          @map("scheduled_termination_at") @db.Date
 
   // ── Internal approval chain (BASE / existing-base only) ───────────────
   // NEW-base rows, admin backfill and bulk-import stay NOT_REQUIRED and apply
   // immediately. BASE rows walk SUPER_ADMIN_2 → [SAM_HEAD] → ACCOUNTS; the
   // change is applied to the account only on the terminal APPROVED transition.
-  approvalStatus         ApprovalStatus       @default(NOT_REQUIRED) @map("approval_status")
+  approvalStatus  ApprovalStatus @default(NOT_REQUIRED) @map("approval_status")
   /// Mandatory when approvalStatus=REJECTED — surfaced back to the raising SAM.
-  rejectionReason        String?              @map("rejection_reason")
+  rejectionReason String?        @map("rejection_reason")
   /// User id of the approver who rejected. Free String vs FK to keep parity
   /// with the other decidedBy columns; we don't cascade on user delete here.
-  rejectedBy             String?              @map("rejected_by") @db.Uuid
-  rejectedAt             DateTime?            @map("rejected_at") @db.Timestamptz(6)
+  rejectedBy      String?        @map("rejected_by") @db.Uuid
+  rejectedAt      DateTime?      @map("rejected_at") @db.Timestamptz(6)
   /// User id of the approver who gave the final APPROVED sign-off, and when.
   /// Populated on the terminal approval so the Approved history tab can show
   /// who/when without joining audit_logs. Terminal stage is ACCOUNTS for
   /// non-disconnections and SUPER_ADMIN_2 for disconnections.
-  approvedBy             String?              @map("approved_by") @db.Uuid
-  approvedAt             DateTime?            @map("approved_at") @db.Timestamptz(6)
+  approvedBy      String?        @map("approved_by") @db.Uuid
+  approvedAt      DateTime?      @map("approved_at") @db.Timestamptz(6)
 
   /// Material-recovery outcome, captured by SUPER_ADMIN_2 on the FINAL
   /// disconnection approval. `false` (not recovered) still approves — it's
   /// recorded for follow-up, never blocking. NULL on non-disconnection rows
   /// and on anything decided before this stage existed.
-  materialRecovered      Boolean?             @map("material_recovered")
-  materialRecoveryNotes  String?              @map("material_recovery_notes")
+  materialRecovered     Boolean? @map("material_recovered")
+  materialRecoveryNotes String?  @map("material_recovery_notes")
 
-  createdAt              DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   account Account @relation(fields: [accountId], references: [id], onDelete: Restrict)
 
@@ -270,10 +270,10 @@ model CommercialChange {
 /// CRM dedupes on `samLeadId` so a double-click on Submit doesn't create two
 /// leads on their side; SAM still stamps two rows here for forensics.
 model SamLeadDispatch {
-  id        String   @id @default(uuid()) @db.Uuid
+  id        String @id @default(uuid()) @db.Uuid
   /// SAM-generated UUID sent to CRM for idempotency. Unique on the dispatch
   /// table so we can detect (and short-circuit) accidental re-submits.
-  samLeadId String   @unique @map("sam_lead_id") @db.Uuid
+  samLeadId String @unique @map("sam_lead_id") @db.Uuid
 
   // Form snapshot — kept on the row so the history view doesn't need CRM
   // (or doesn't need an extra CRM round-trip).
@@ -302,8 +302,8 @@ model SamLeadDispatch {
   status      String
   errorReason String? @map("error_reason")
 
-  createdBy User     @relation(fields: [createdById], references: [id], onDelete: Restrict)
-  createdById String  @map("created_by") @db.Uuid
+  createdBy   User     @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdById String   @map("created_by") @db.Uuid
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@index([createdById])
@@ -311,33 +311,116 @@ model SamLeadDispatch {
   @@map("sam_lead_dispatches")
 }
 
+/// SAM operator raised an MSP lead — a managed-services opportunity (firewalls,
+/// managed networking) handed to the MSP CRM, which is a different product from
+/// the ISP CRM that `SamLeadDispatch` feeds.
+///
+/// Kept apart from `SamLeadDispatch` on purpose: that contract makes SAM pick
+/// the BDM up-front (three NOT NULL assignment columns an MSP lead can't fill),
+/// while here the MSP TL assigns and we learn the outcome by polling.
+///
+/// `externalRef` is what MSP dedupes on, so a retried send can never create a
+/// second lead on their side. The `msp*` columns are a cache of their status
+/// object, refreshed by the sync job (see msp-sync.job.ts).
+model MspLeadDispatch {
+  id          String @id @default(uuid()) @db.Uuid
+  /// Our lead id as MSP knows it. Equal to `id`, stored explicitly because the
+  /// sync looks rows up by exactly the value MSP echoes back.
+  externalRef String @unique @map("external_ref")
+
+  // Form snapshot — the list view never needs MSP to render a row.
+  companyName   String  @map("company_name")
+  contactPerson String  @map("contact_person")
+  phone         String
+  /// Required here (optional on an ILL lead): MSP rejects a lead without one.
+  email         String
+  requirement   String?
+  notes         String?
+
+  // Tax details — all optional. MSP validates the GSTIN and derives the state
+  // from its first two digits; anything unusable is kept in their lead's notes
+  // rather than rejected, so we pass these through without gatekeeping.
+  customerGstin  String? @map("customer_gstin")
+  customerState  String? @map("customer_state")
+  billingAddress String? @map("billing_address")
+
+  /// 'HARDWARE' | 'SOFTWARE'. Sending a classification AND at least one
+  /// subcategory makes the lead arrive on MSP already CATEGORIZED, so their
+  /// team lead only has to assign it.
+  classification String?
+  /// Their product names, e.g. ["Firewall", "Switches"] — see
+  /// frontend/lib/msp-categories.ts, which mirrors MSP's own list.
+  subcategories  String[]
+
+  /// 'SENT' (MSP has it), 'PENDING' (temporary failure — the sync job retries),
+  /// 'REJECTED' (MSP said 400; needs a human, never retried).
+  sendStatus    String    @map("send_status")
+  sendError     String?   @map("send_error")
+  sendAttempts  Int       @default(0) @map("send_attempts")
+  lastAttemptAt DateTime? @map("last_attempt_at") @db.Timestamptz(6)
+
+  // MSP's status object, as last seen. Null until the first successful send.
+  mspLeadId      String?   @map("msp_lead_id")
+  mspStatus      String?   @map("msp_status")
+  mspStatusLabel String?   @map("msp_status_label")
+  mspAssignedTo  String?   @map("msp_assigned_to")
+  /// Climbs on a repeat order from a closed customer; status goes back to
+  /// ASSIGNED at the same time. Expected, not an error.
+  mspOrderNo     Int?      @map("msp_order_no")
+  mspDropReason  String?   @map("msp_drop_reason")
+  /// Set when MSP reports the lead deleted on their side.
+  mspRemovedAt   DateTime? @map("msp_removed_at") @db.Timestamptz(6)
+  mspSyncedAt    DateTime? @map("msp_synced_at") @db.Timestamptz(6)
+
+  createdBy   User     @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdById String   @map("created_by") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([createdById])
+  @@index([createdAt])
+  @@index([sendStatus])
+  @@map("msp_lead_dispatches")
+}
+
+/// Where a polling integration left off. One row per cursor, keyed by name
+/// (e.g. 'msp_last_synced_at'). The value is the remote server's own clock —
+/// never ours — so a clock skew between us and them can't skip changes.
+model SyncCursor {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("sync_cursors")
+}
+
 model Meeting {
-  id                 String       @id @default(uuid()) @db.Uuid
+  id                  String      @id @default(uuid()) @db.Uuid
   /// Null for a PROSPECT meeting — a visit to a company that is not (yet) a
   /// customer in SAM. Exactly one of accountId / prospectCompany is set; the
   /// API enforces that, see meetings.controller.ts:momTargetSchema.
-  accountId          String?      @map("account_id") @db.Uuid
-  scheduledAt        DateTime     @map("scheduled_at") @db.Timestamptz(6)
-  heldAt             DateTime?    @map("held_at") @db.Timestamptz(6)
-  agenda             String?
-  momContent         String?      @map("mom_content")
-  momSentAt          DateTime?    @map("mom_sent_at") @db.Timestamptz(6)
-  meetingType        MeetingType  @default(ONLINE) @map("meeting_type")
-  location           String?
+  accountId           String?     @map("account_id") @db.Uuid
+  scheduledAt         DateTime    @map("scheduled_at") @db.Timestamptz(6)
+  heldAt              DateTime?   @map("held_at") @db.Timestamptz(6)
+  agenda              String?
+  momContent          String?     @map("mom_content")
+  momSentAt           DateTime?   @map("mom_sent_at") @db.Timestamptz(6)
+  meetingType         MeetingType @default(ONLINE) @map("meeting_type")
+  location            String?
   /// JSON-stringified array of {name, position} — kept as TEXT to tolerate legacy comma-separated form.
-  clientParticipants String?      @map("client_participants")
-  gazonParticipants  String?      @map("gazon_participants")
+  clientParticipants  String?     @map("client_participants")
+  gazonParticipants   String?     @map("gazon_participants")
   /// JSON array of {srNo, discussionDescription, actionOwner, planOfAction, closureDate, currentStatus}.
-  actionItems        Json?        @map("action_items")
+  actionItems         Json?       @map("action_items")
   /// Typed-in details for a prospect meeting. Company + contact are required
   /// when there is no accountId; phone/email are optional, though an email is
   /// needed for the MOM mail to have a recipient.
-  prospectCompany     String? @map("prospect_company")
-  prospectContactName String? @map("prospect_contact_name")
-  prospectPhone       String? @map("prospect_phone")
-  prospectEmail       String? @map("prospect_email")
-  createdBy          String       @map("created_by") @db.Uuid
-  createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  prospectCompany     String?     @map("prospect_company")
+  prospectContactName String?     @map("prospect_contact_name")
+  prospectPhone       String?     @map("prospect_phone")
+  prospectEmail       String?     @map("prospect_email")
+  createdBy           String      @map("created_by") @db.Uuid
+  createdAt           DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
 
   account Account? @relation(fields: [accountId], references: [id], onDelete: Restrict)
 
@@ -400,13 +483,13 @@ model AuditLogArchive {
 /// is soft — it hides the notification from that user's feed but never
 /// touches the audit row itself.
 model NotificationState {
-  id           String    @id @default(uuid()) @db.Uuid
-  userId       String    @map("user_id") @db.Uuid
-  auditLogId   String    @map("audit_log_id") @db.Uuid
-  readAt       DateTime? @map("read_at") @db.Timestamptz(6)
-  dismissedAt  DateTime? @map("dismissed_at") @db.Timestamptz(6)
-  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id          String    @id @default(uuid()) @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
+  auditLogId  String    @map("audit_log_id") @db.Uuid
+  readAt      DateTime? @map("read_at") @db.Timestamptz(6)
+  dismissedAt DateTime? @map("dismissed_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   auditLog AuditLog @relation(fields: [auditLogId], references: [id], onDelete: Cascade)
@@ -426,7 +509,7 @@ enum IntegrationStatus {
 
 model IntegrationEvent {
   id              String            @id @default(uuid()) @db.Uuid
-  source          String            // 'CRM' for now; future: BILLING, etc.
+  source          String // 'CRM' for now; future: BILLING, etc.
   eventType       String            @map("event_type")
   /// External event UUID supplied by the source — primary idempotency key.
   externalEventId String            @unique @map("external_event_id")
@@ -469,6 +552,7 @@ model User {
   ownedAccounts      Account[]           @relation("SamOwner")
   notificationStates NotificationState[]
   samLeadDispatches  SamLeadDispatch[]
+  mspLeadDispatches  MspLeadDispatch[]
   feedbacks          Feedback[]
 
   @@map("users")

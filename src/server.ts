@@ -17,6 +17,7 @@ import { notificationsRouter } from './modules/notifications/notifications.route
 import { probableChurnRouter } from './modules/probable-churn/probable-churn.routes.js';
 import { sidebarRouter } from './modules/sidebar/sidebar.routes.js';
 import { usersRouter } from './modules/users/users.routes.js';
+import { startMspLeadSync } from './services/integrations/msp/msp-sync.job.js';
 
 export const app = express();
 // Behind nginx / Caddy / Cloudflare, `X-Forwarded-For` carries the real
@@ -65,6 +66,9 @@ app.use(errorHandler);
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.PORT ?? 5500);
   app.listen(port, () => console.log(`SAM backend listening on :${port}`));
+  // MSP CRM doesn't push lead statuses to us, so we poll. Started here rather
+  // than at module scope so importing `app` (tests, scripts) starts no timers.
+  startMspLeadSync();
 }
 
 export default app;

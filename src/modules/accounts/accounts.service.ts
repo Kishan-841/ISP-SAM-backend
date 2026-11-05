@@ -48,6 +48,7 @@ export type AccountUpdatePatch = {
   customerCode?: string | null;
   circuitId?: string | null;
   address?: string | null;
+  city?: string | null;
   gstNumber?: string | null;
   contactPersonName?: string | null;
   industryType?: string | null;
@@ -385,6 +386,7 @@ export const accountsService = {
         'customerCode',
         'circuitId',
         'address',
+        'city',
         'gstNumber',
         'contactPersonName',
         'industryType',

@@ -38,6 +38,7 @@ const updateSchema = z.object({
   customerCode: optionalString,
   circuitId: optionalString,
   address: optionalString,
+  city: optionalString,
   gstNumber: optionalString,
   contactPersonName: optionalString,
   industryType: optionalString,

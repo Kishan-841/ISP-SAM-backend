@@ -531,3 +531,172 @@ describe('POST /integrations/crm/quick-disconnect-decision', () => {
     expect(res.status).toBe(401);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Descriptive customer fields (lead id, username, address, city, GST,
+// industry, IP details, zone). These columns existed and the detail page
+// rendered them, but the inbound Zod schema didn't list the keys — and a
+// non-strict Zod object silently strips anything it doesn't know. The CRM had
+// been sending `leadNumber` for months with no error and no effect.
+// ---------------------------------------------------------------------------
+describe('customer.activated — descriptive fields', () => {
+  const withDetails = (over: Record<string, unknown> = {}) => {
+    const base = samplePayload();
+    return {
+      ...base,
+      customer: {
+        ...base.customer,
+        leadId: 'GAZ-1535',
+        userName: 'dwl_undri',
+        contactPersonName: 'Abrar Shaikh',
+        address: 'Plot 14, Mundhwa Industrial Estate',
+        city: 'Pune',
+        gstNumber: '27AAIFD5398J1ZV',
+        industryType: 'IT',
+        ipDetails: '103.21.58.10, 103.21.58.11',
+        circle: 'Mundhwa',
+        ...over,
+      },
+    } as Payload;
+  };
+
+  it('stores every descriptive field on create', async () => {
+    const payload = withDetails();
+    const res = await postWebhook(payload);
+    expect(res.status).toBe(201);
+
+    const account = await prisma.account.findUnique({
+      where: { externalCrmId: payload.customer.externalId },
+    });
+    expect(account?.leadId).toBe('GAZ-1535');
+    expect(account?.userName).toBe('dwl_undri');
+    expect(account?.contactPersonName).toBe('Abrar Shaikh');
+    expect(account?.address).toBe('Plot 14, Mundhwa Industrial Estate');
+    expect(account?.city).toBe('Pune');
+    expect(account?.gstNumber).toBe('27AAIFD5398J1ZV');
+    expect(account?.industryType).toBe('IT');
+    expect(account?.ipDetails).toBe('103.21.58.10, 103.21.58.11');
+    expect(account?.circle).toBe('Mundhwa');
+  });
+
+  it('accepts the CRM legacy leadNumber key for lead id', async () => {
+    const payload = withDetails({ leadId: undefined, leadNumber: 'GAZ-0099' });
+    const res = await postWebhook(payload);
+    expect(res.status).toBe(201);
+
+    const account = await prisma.account.findUnique({
+      where: { externalCrmId: payload.customer.externalId },
+    });
+    expect(account?.leadId).toBe('GAZ-0099');
+  });
+
+  it('backfills an account that was activated before these fields existed', async () => {
+    // Simulates the real situation: SAM already holds the customer with blank
+    // details, and the CRM resync re-sends a fresh event for the same lead.
+    const first = samplePayload();
+    expect((await postWebhook(first)).status).toBe(201);
+
+    const before = await prisma.account.findUnique({
+      where: { externalCrmId: first.customer.externalId },
+    });
+    expect(before?.address).toBeNull();
+    expect(before?.gstNumber).toBeNull();
+
+    const resync = {
+      ...withDetails(),
+      eventId: crypto.randomUUID(),
+      customer: {
+        ...withDetails().customer,
+        externalId: first.customer.externalId,
+        circuitId: first.customer.circuitId,
+      },
+    } as Payload;
+    expect((await postWebhook(resync)).status).toBe(201);
+
+    const after = await prisma.account.findUnique({
+      where: { externalCrmId: first.customer.externalId },
+    });
+    expect(after?.id).toBe(before?.id); // same row, not a second account
+    expect(after?.address).toBe('Plot 14, Mundhwa Industrial Estate');
+    expect(after?.city).toBe('Pune');
+    expect(after?.gstNumber).toBe('27AAIFD5398J1ZV');
+    expect(after?.leadId).toBe('GAZ-1535');
+  });
+
+  it('never blanks a SAM-side edit when the CRM has no value', async () => {
+    // The whole point of the "CRM wins, but never blanks" rule: an operator
+    // typed the address in here, the CRM doesn't know it, a resync must not
+    // destroy it.
+    const payload = withDetails();
+    expect((await postWebhook(payload)).status).toBe(201);
+
+    await prisma.account.update({
+      where: { externalCrmId: payload.customer.externalId },
+      data: { address: 'Corrected by SAM operator', gstNumber: '27ZZZZZ1234Z1ZZ' },
+    });
+
+    const resync = {
+      ...payload,
+      eventId: crypto.randomUUID(),
+      customer: {
+        ...payload.customer,
+        address: null,
+        gstNumber: '   ',
+        city: 'Mumbai',
+      },
+    } as Payload;
+    expect((await postWebhook(resync)).status).toBe(201);
+
+    const after = await prisma.account.findUnique({
+      where: { externalCrmId: payload.customer.externalId },
+    });
+    expect(after?.address).toBe('Corrected by SAM operator'); // null = no opinion
+    expect(after?.gstNumber).toBe('27ZZZZZ1234Z1ZZ');         // blank = no opinion
+    expect(after?.city).toBe('Mumbai');                        // a real value wins
+  });
+
+  it('trims whitespace off incoming values', async () => {
+    const payload = withDetails({ city: '  Pune  ', userName: ' dwl_undri ' });
+    expect((await postWebhook(payload)).status).toBe(201);
+
+    const account = await prisma.account.findUnique({
+      where: { externalCrmId: payload.customer.externalId },
+    });
+    expect(account?.city).toBe('Pune');
+    expect(account?.userName).toBe('dwl_undri');
+  });
+
+  it('still accepts a payload with none of the new fields', async () => {
+    // An older CRM build must keep working through the cutover.
+    const res = await postWebhook(samplePayload());
+    expect(res.status).toBe(201);
+  });
+
+  it('saves the other fields when the lead id is already taken', async () => {
+    // accounts.lead_id is unique. A clash must not cost us the other eight
+    // fields, nor leave the CRM retrying a payload that can never succeed.
+    const first = withDetails();
+    expect((await postWebhook(first)).status).toBe(201);
+
+    const second = withDetails({ city: 'Nashik' });
+    const payload = {
+      ...second,
+      customer: { ...second.customer, externalId: `lead-${crypto.randomUUID().slice(0, 8)}` },
+    } as Payload;
+    const res = await postWebhook(payload);
+
+    expect(res.status).toBe(201);
+    const account = await prisma.account.findUnique({
+      where: { externalCrmId: payload.customer.externalId },
+    });
+    expect(account?.leadId).toBeNull();      // dropped — the clashing key
+    expect(account?.city).toBe('Nashik');    // everything else landed
+    expect(account?.gstNumber).toBe('27AAIFD5398J1ZV');
+
+    const event = await prisma.integrationEvent.findUnique({
+      where: { externalEventId: payload.eventId },
+    });
+    expect(event?.status).toBe('PROCESSED');
+    expect(event?.statusReason).toContain('lead_id');
+  });
+});

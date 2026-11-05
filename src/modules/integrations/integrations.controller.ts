@@ -15,6 +15,30 @@ const customerSchema = z
     circuitId: z.string().optional().nullable(),
     bandwidthMbps: z.number().int().positive().optional().nullable(),
     currentPlan: z.string().optional().nullable(),
+    // ── Fields the CRM started sending so the customer detail page stops
+    //    showing dashes. All optional: a CRM that predates this still
+    //    validates, and a field the CRM doesn't know sends null rather than
+    //    an empty string. The service treats null as "no opinion" and leaves
+    //    whatever SAM already holds alone.
+    //
+    //    NB: this object is NOT .strict(), so anything not listed here is
+    //    silently dropped at the boundary — which is exactly how `leadNumber`
+    //    went missing for months without a single 400. Add the key here or it
+    //    does not exist, however faithfully the CRM sends it.
+    //
+    //    `leadId` is the canonical key; `leadNumber` is the CRM's older name
+    //    for the same value, accepted during the cutover.
+    leadId: z.string().optional().nullable(),
+    leadNumber: z.string().optional().nullable(),
+    userName: z.string().optional().nullable(),
+    contactPersonName: z.string().optional().nullable(),
+    address: z.string().optional().nullable(),
+    city: z.string().optional().nullable(),
+    gstNumber: z.string().optional().nullable(),
+    industryType: z.string().optional().nullable(),
+    ipDetails: z.string().optional().nullable(),
+    // SAM calls the network zone "circle".
+    circle: z.string().optional().nullable(),
     // CRM sends `currentArc` (annual). `currentMrr` (monthly) is still
     // accepted for backwards compatibility with older payloads — the service
     // multiplies it by 12 at ingest. At least one must be provided.

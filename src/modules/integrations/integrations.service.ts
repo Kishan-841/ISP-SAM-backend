@@ -25,6 +25,23 @@ export type CustomerActivatedPayload = {
     circuitId?: string | null;
     bandwidthMbps?: number | null;
     currentPlan?: string | null;
+    /** CRM's human-readable lead number, e.g. "GAZ-1535". `leadNumber` is
+     *  the CRM's older name for the same value — accepted during cutover. */
+    leadId?: string | null;
+    leadNumber?: string | null;
+    /** Internal connection username set by CRM's NOC, e.g. "dwl_undri". */
+    userName?: string | null;
+    /** Primary contact at the customer. Distinct from the account's
+     *  clientName, which is derived from contactName. */
+    contactPersonName?: string | null;
+    address?: string | null;
+    city?: string | null;
+    gstNumber?: string | null;
+    industryType?: string | null;
+    /** Comma-separated assigned IPs, free text. */
+    ipDetails?: string | null;
+    /** Network zone. CRM calls it "zone"; we store it as `circle`. */
+    circle?: string | null;
     /**
      * Annual figure. CRM started sending this directly.
      * `currentMrr` (monthly) is still accepted at the boundary as a
@@ -36,6 +53,39 @@ export type CustomerActivatedPayload = {
     onboardingDate: string;
   };
 };
+
+/**
+ * CRM-owned descriptive fields, mapped onto our column names.
+ *
+ * Only keys the CRM actually has a value for are returned. A null, undefined
+ * or whitespace-only value means "the CRM doesn't know this", NOT "clear it"
+ * — so an operator who typed an address into SAM by hand never loses it to a
+ * replay, and the CRM's backfill sweep can only ever add information.
+ *
+ * Consequence worth knowing: a field cleared on the CRM side will not clear
+ * here. Blanking a value is a SAM-side edit, by design.
+ */
+function crmDescriptiveFields(
+  c: CustomerActivatedPayload['customer'],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const put = (column: string, value?: string | null) => {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    if (trimmed) out[column] = trimmed;
+  };
+
+  put('leadId', c.leadId ?? c.leadNumber);
+  put('userName', c.userName);
+  put('contactPersonName', c.contactPersonName ?? c.contactName);
+  put('address', c.address);
+  put('city', c.city);
+  put('gstNumber', c.gstNumber);
+  put('industryType', c.industryType);
+  put('ipDetails', c.ipDetails);
+  put('circle', c.circle);
+
+  return out;
+}
 
 /** Resolve the annual ARC from whichever field the CRM sent. */
 function resolveCurrentArc(c: CustomerActivatedPayload['customer']): number {
@@ -175,11 +225,20 @@ export const integrationsService = {
     //    silent about the actual cause.
     const c = payload.customer;
     const currentArc = resolveCurrentArc(c);
+    // Descriptive fields go into BOTH create and update: the CRM resends
+    // customer.activated to backfill accounts that predate these fields, and
+    // a create-only spread would make that sweep a no-op.
+    const descriptive = crmDescriptiveFields(c);
+    // Non-null when the event was applied but something had to be dropped.
+    // Carried into step 3 so the admin /integrations page shows it — step 3
+    // otherwise clears statusReason on success.
+    let degradedReason: string | null = null;
     let account: { id: string };
     try {
       account = await prisma.account.upsert({
         where: { externalCrmId: c.externalId },
         create: {
+          ...descriptive,
           clientName: c.contactName?.trim() || c.companyName,
           companyName: c.companyName,
           kittyType: 'NEW',
@@ -198,6 +257,7 @@ export const integrationsService = {
           bandwidthMbps: c.bandwidthMbps ?? null,
         },
         update: {
+          ...descriptive,
           companyName: c.companyName,
           clientName: c.contactName?.trim() || c.companyName,
           currentArc: new Prisma.Decimal(currentArc),
@@ -212,15 +272,66 @@ export const integrationsService = {
         select: { id: true },
       });
     } catch (err) {
-      const reason = await describeIngestError(err, c);
-      await safeUpdateStatusReason(event.id, reason);
-      throw err;
+      // accounts.lead_id is @unique. If some other account already holds this
+      // lead number — a duplicate from an Excel import, or two CRM leads for
+      // the same site — refusing the whole event would cost us the other
+      // eight fields and leave the CRM retrying a payload that can never
+      // succeed. Drop just the offending key and take the rest.
+      if (isUniqueViolationOn(err, 'lead_id') && descriptive.leadId) {
+        const clashing = descriptive.leadId;
+        delete descriptive.leadId;
+        account = await prisma.account.upsert({
+          where: { externalCrmId: c.externalId },
+          create: {
+            ...descriptive,
+            clientName: c.contactName?.trim() || c.companyName,
+            companyName: c.companyName,
+            kittyType: 'NEW',
+            contractStatus: 'ACTIVE',
+            currentArc: new Prisma.Decimal(currentArc),
+            startOfPeriodArc: new Prisma.Decimal(currentArc),
+            onboardingDate: new Date(c.onboardingDate),
+            externalCrmId: c.externalId,
+            email: c.email ?? null,
+            mobileNumber: c.phone ?? null,
+            currentPlan: c.currentPlan ?? null,
+            circuitId: c.circuitId ?? null,
+            bandwidthMbps: c.bandwidthMbps ?? null,
+          },
+          update: {
+            ...descriptive,
+            companyName: c.companyName,
+            clientName: c.contactName?.trim() || c.companyName,
+            currentArc: new Prisma.Decimal(currentArc),
+            email: c.email ?? null,
+            mobileNumber: c.phone ?? null,
+            currentPlan: c.currentPlan ?? null,
+            circuitId: c.circuitId ?? null,
+            bandwidthMbps: c.bandwidthMbps ?? null,
+          },
+          select: { id: true },
+        });
+        degradedReason =
+          `Applied without lead_id: '${clashing}' already belongs to another account. ` +
+          'Every other field was saved. Fix the duplicate lead number on the CRM side.';
+        console.warn(
+          `[integrations] lead_id '${clashing}' already taken; ingested account ${c.externalId} without it.`,
+        );
+      } else {
+        const reason = await describeIngestError(err, c);
+        await safeUpdateStatusReason(event.id, reason);
+        throw err;
+      }
     }
 
     // 3. Mark the event processed and link the account.
     await prisma.integrationEvent.update({
       where: { id: event.id },
-      data: { status: 'PROCESSED', accountId: account.id, statusReason: null },
+      data: {
+        status: 'PROCESSED',
+        accountId: account.id,
+        statusReason: degradedReason,
+      },
     });
 
     // 4. Best-effort: notify all SAM_HEADs that a new customer is in their
@@ -801,6 +912,16 @@ async function describeIngestError(
   }
   if (err instanceof Error) return err.message;
   return 'Unknown ingest error';
+}
+
+/** True when `err` is a Prisma unique-constraint violation naming `column`
+ *  (Postgres reports targets as snake_case column names). */
+function isUniqueViolationOn(err: unknown, column: string): boolean {
+  if (!(err instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (err.code !== 'P2002') return false;
+  const target = (err.meta?.target ?? []) as string[] | string;
+  const fields = Array.isArray(target) ? target : [String(target)];
+  return fields.includes(column);
 }
 
 /**

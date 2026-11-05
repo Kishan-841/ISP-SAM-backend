@@ -110,6 +110,10 @@ model Account {
   /// Free-form installation/service address. Populated by Excel import or
   /// edited in-app. Single textarea on the UI — no structured fields.
   address            String?
+  /// City of the service address. Sent by the CRM on customer.activated and
+  /// editable in-app. Separate from `address` (a free-form textarea) so it
+  /// survives an address edit and can be filtered on.
+  city               String?
   /// GSTIN — e.g. "27AAIFD5398J1ZV". 15-char Indian tax ID. Not unique:
   /// multiple sites of the same business share one GST.
   gstNumber          String?  @map("gst_number")

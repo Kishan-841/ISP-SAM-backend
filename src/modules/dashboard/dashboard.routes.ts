@@ -22,4 +22,9 @@ dashboardRouter.get(
   requireRole('ADMIN', 'SAM_HEAD', 'SUPER_ADMIN_2'),
   dashboardController.meetingSummary,
 );
+dashboardRouter.get(
+  '/geography',
+  requireRole('ADMIN', 'SAM_HEAD', 'SUPER_ADMIN_2'),
+  dashboardController.geography,
+);
 dashboardRouter.get('/alerts', dashboardController.alerts);

@@ -19,7 +19,7 @@ export type DashboardRequester = { id: string; role: UserRole };
  * SAM outside their team gets an empty dashboard rather than another team's
  * numbers. No membership lookup needed — the intersection is the guard.
  */
-async function buildAccountScope(
+export async function buildAccountScope(
   requester: DashboardRequester,
   samId?: string,
 ): Promise<Prisma.AccountWhereInput> {

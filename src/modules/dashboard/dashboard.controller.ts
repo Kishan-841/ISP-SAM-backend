@@ -7,6 +7,7 @@ import {
 } from './dashboard.service.js';
 import { computeSamDetail, computeTeamPerformance } from './team-performance.service.js';
 import { computeMeetingSummary } from './meeting-summary.service.js';
+import { computeGeography } from './geography.service.js';
 import { computeAlerts } from './alerts.service.js';
 import { getBucketChanges } from './bucket-changes.service.js';
 import type { AuthedRequest } from '../auth/auth.middleware.js';
@@ -125,6 +126,18 @@ export const dashboardController = {
       to = null;
     }
     const data = await computeMeetingSummary({ from, to, requester: req.user });
+    res.json(data);
+  },
+
+  async geography(req: AuthedRequest, res: Response) {
+    if (!req.user) {
+      res.status(401).json({ error: 'Unauthenticated' });
+      return;
+    }
+    const data = await computeGeography({
+      requester: req.user,
+      samId: samFilter(req.query.sam),
+    });
     res.json(data);
   },
 

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import { accountsController } from './accounts.controller.js';
 import { importController } from './import/import.controller.js';
+import { bulkUpdateController } from './bulk-update/bulk-update.controller.js';
 import { requireAuth, requireRole } from '../auth/auth.middleware.js';
 
 // Excel-import uploader. Extension allowlist + 10 MB cap. The xlsx
@@ -42,6 +43,24 @@ accountsRouter.post(
     });
   },
   importController.upload,
+);
+// Enrichment of customers SAM already holds (zone / city / industry),
+// matched on circuit ID. Shares the uploader with /import but NOT its
+// service: this one has no create path, so a sheet of existing customers
+// can never duplicate the book.
+accountsRouter.post(
+  '/bulk-update',
+  requireRole('ADMIN', 'SAM_HEAD'),
+  (req, res, next) => {
+    upload.single('file')(req, res, (err) => {
+      if (err) {
+        res.status(422).json({ error: err.message });
+        return;
+      }
+      next();
+    });
+  },
+  bulkUpdateController.upload,
 );
 accountsRouter.get('/:id', accountsController.getById);
 accountsRouter.get('/:id/journey', accountsController.journey);

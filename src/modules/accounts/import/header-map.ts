@@ -25,6 +25,9 @@ export type CanonicalRow = {
   circuitId?: string;
   customerCode?: string;
   address?: string;
+  /** City of the service address — kept separate from the free-form
+   *  `address` so it survives an address edit and can be grouped on. */
+  city?: string;
   /** SAM owner identifiers — resolved to a user at import time. Email is
    *  matched first (unique), then name as a fallback. */
   samEmail?: string;
@@ -165,6 +168,15 @@ export const HEADER_SYNONYMS: Record<string, ParsedRowKey> = {
   location: 'address',
   siteaddress: 'address',
   billingaddress: 'address',
+
+  // city — a column of its own, NOT part of the free-form address. Note
+  // "location" is deliberately absent: it already maps to address above,
+  // and operators use it for a full site address far more often than a
+  // bare city name.
+  city: 'city',
+  cityname: 'city',
+  citytown: 'city',
+  town: 'city',
 
   // SAM owner — email (preferred, unique) or name (fallback)
   samemail: 'samEmail',

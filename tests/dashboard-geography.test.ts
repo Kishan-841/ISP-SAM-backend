@@ -152,3 +152,122 @@ describe('GET /dashboard/geography', () => {
     expect(res.body.cities[1]).toMatchObject({ name: 'Satara', zone: 'Kolhapur' });
   });
 });
+
+describe('GET /dashboard/geography — industry bifurcation', () => {
+  it('rolls customers and ARC up by industry', async () => {
+    const admin = await seedUser({ email: 'admin@g.com', role: 'ADMIN' });
+    const token = await tokenFor(admin.id, 'ADMIN');
+
+    await seedAccount({ clientName: 'A', industryType: 'Manufacturing', currentArc: 300000 });
+    await seedAccount({ clientName: 'B', industryType: 'Manufacturing', currentArc: 200000 });
+    await seedAccount({ clientName: 'C', industryType: 'IT', currentArc: 100000 });
+
+    const res = await authedGet(app, '/dashboard/geography', token);
+    expect(res.status).toBe(200);
+
+    // Biggest book first, same as zones.
+    expect(res.body.industry.rows[0]).toMatchObject({
+      name: 'Manufacturing',
+      customerCount: 2,
+      totalArc: 500000,
+    });
+    expect(res.body.industry.rows[1]).toMatchObject({ name: 'IT', customerCount: 1 });
+    expect(res.body.industry.totals.industryCount).toBe(2);
+    expect(res.body.industry.rows[0].arcSharePercent).toBe(83.33);
+  });
+
+  it('keeps customers with no industry out of the rows and in their own bucket', async () => {
+    const admin = await seedUser({ email: 'admin@g.com', role: 'ADMIN' });
+    const token = await tokenFor(admin.id, 'ADMIN');
+
+    await seedAccount({ clientName: 'Known', industryType: 'IT', currentArc: 100000 });
+    await seedAccount({ clientName: 'Blank', industryType: '   ', currentArc: 50000 });
+    await seedAccount({ clientName: 'Null', industryType: null, currentArc: 25000 });
+
+    const res = await authedGet(app, '/dashboard/geography', token);
+    expect(res.body.industry.rows.map((r: { name: string }) => r.name)).toEqual(['IT']);
+    expect(res.body.industry.unmapped).toEqual({ customerCount: 2, totalArc: 75000 });
+    expect(res.body.industry.totals.coveragePercent).toBe(33.33);
+  });
+
+  it('treats industry labels that differ only by case or spacing as one industry', async () => {
+    const admin = await seedUser({ email: 'admin@g.com', role: 'ADMIN' });
+    const token = await tokenFor(admin.id, 'ADMIN');
+
+    await seedAccount({ clientName: 'A', industryType: 'Manufacturing', currentArc: 100000 });
+    await seedAccount({ clientName: 'B', industryType: ' manufacturing ', currentArc: 100000 });
+    await seedAccount({ clientName: 'C', industryType: 'MANUFACTURING', currentArc: 100000 });
+
+    const res = await authedGet(app, '/dashboard/geography', token);
+    expect(res.body.industry.rows).toHaveLength(1);
+    expect(res.body.industry.rows[0].customerCount).toBe(3);
+    // Three different spellings, one each — the tie goes to the more
+    // capitalised one rather than whichever row the database returned first.
+    expect(res.body.industry.rows[0].name).toBe('MANUFACTURING');
+  });
+
+  it('labels an industry with the spelling most customers use', async () => {
+    const admin = await seedUser({ email: 'admin@g.com', role: 'ADMIN' });
+    const token = await tokenFor(admin.id, 'ADMIN');
+
+    // One stray lowercase entry must not rename the industry for everyone.
+    await seedAccount({ clientName: 'A', industryType: 'IT', currentArc: 100000 });
+    await seedAccount({ clientName: 'B', industryType: 'IT', currentArc: 100000 });
+    await seedAccount({ clientName: 'C', industryType: ' it ', currentArc: 100000 });
+
+    const res = await authedGet(app, '/dashboard/geography', token);
+    expect(res.body.industry.rows).toHaveLength(1);
+    expect(res.body.industry.rows[0].name).toBe('IT');
+  });
+
+  it('splits industries by kitty and excludes TERMINATED', async () => {
+    const admin = await seedUser({ email: 'admin@g.com', role: 'ADMIN' });
+    const token = await tokenFor(admin.id, 'ADMIN');
+
+    await seedAccount({ clientName: 'Base', industryType: 'IT', kittyType: 'BASE', currentArc: 100000 });
+    await seedAccount({ clientName: 'New', industryType: 'IT', kittyType: 'NEW', currentArc: 40000 });
+    await seedAccount({
+      clientName: 'Gone',
+      industryType: 'IT',
+      currentArc: 900000,
+      contractStatus: 'TERMINATED',
+    });
+
+    const res = await authedGet(app, '/dashboard/geography', token);
+    expect(res.body.industry.rows[0]).toMatchObject({
+      customerCount: 2,
+      totalArc: 140000,
+      baseCount: 1,
+      newCount: 1,
+      baseArc: 100000,
+      newArc: 40000,
+    });
+  });
+
+  it('scopes industries to the requesting SAM_HEAD team', async () => {
+    const head = await seedUser({ email: 'head@g.com', role: 'SAM_HEAD' });
+    const mine = await seedUser({ email: 'mine@g.com', role: 'SAM' });
+    const theirs = await seedUser({ email: 'theirs@g.com', role: 'SAM' });
+    await (await import('../src/prisma.js')).prisma.user.update({
+      where: { id: mine.id },
+      data: { samHeadId: head.id },
+    });
+    const token = await tokenFor(head.id, 'SAM_HEAD');
+
+    await seedAccount({ clientName: 'Mine', industryType: 'IT', samOwnerId: mine.id, currentArc: 100000 });
+    await seedAccount({ clientName: 'Theirs', industryType: 'Pharma', samOwnerId: theirs.id, currentArc: 700000 });
+
+    const res = await authedGet(app, '/dashboard/geography', token);
+    expect(res.body.industry.rows.map((r: { name: string }) => r.name)).toEqual(['IT']);
+  });
+
+  it('returns an empty industry block rather than failing when none is set', async () => {
+    const admin = await seedUser({ email: 'admin@g.com', role: 'ADMIN' });
+    const token = await tokenFor(admin.id, 'ADMIN');
+    await seedAccount({ clientName: 'A', currentArc: 100000 });
+
+    const res = await authedGet(app, '/dashboard/geography', token);
+    expect(res.body.industry.rows).toEqual([]);
+    expect(res.body.industry.totals.coveragePercent).toBe(0);
+  });
+});

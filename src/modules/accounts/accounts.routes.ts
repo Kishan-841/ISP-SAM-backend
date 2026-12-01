@@ -3,6 +3,7 @@ import multer from 'multer';
 import { accountsController } from './accounts.controller.js';
 import { importController } from './import/import.controller.js';
 import { bulkUpdateController } from './bulk-update/bulk-update.controller.js';
+import { exportController } from './export/export.controller.js';
 import { requireAuth, requireRole } from '../auth/auth.middleware.js';
 
 // Excel-import uploader. Extension allowlist + 10 MB cap. The xlsx
@@ -62,6 +63,11 @@ accountsRouter.post(
   },
   bulkUpdateController.upload,
 );
+// Customer export (ADMIN only). The gate lives here, not just on the
+// button: the sheet carries GST numbers, contact people and IP details for
+// the entire book, so a SAM who guesses the URL has to be refused.
+// Declared before '/:id' so "export" isn't swallowed as an account id.
+accountsRouter.get('/export', requireRole('ADMIN'), exportController.download);
 accountsRouter.get('/:id', accountsController.getById);
 accountsRouter.get('/:id/journey', accountsController.journey);
 accountsRouter.post(

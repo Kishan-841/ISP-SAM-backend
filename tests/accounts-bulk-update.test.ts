@@ -156,7 +156,9 @@ describe('POST /accounts/bulk-update', () => {
     const cookie = await adminCookie();
     await seedAccount({ clientName: 'Empty', circuitId: 'CKT-050' });
 
-    const res = await upload(cookie, HEADER + 'Empty,CKT-050,,,\n');
+    // Name blank too: Customer Name is itself an editable column now, so a
+    // row that carries one is a rename instruction, not an empty row.
+    const res = await upload(cookie, HEADER + ',CKT-050,,,\n');
 
     expect(res.body.updated).toBe(0);
     expect(res.body.skipped).toBe(1);
@@ -206,7 +208,7 @@ describe('POST /accounts/bulk-update', () => {
       HEADER +
         'Good,CKT-080,Pune,Pune,IT\n' +
         'Ghost,CKT-404,Pune,Pune,IT\n' +
-        'Nothing,CKT-080,,,\n',
+        ',CKT-080,,,\n',
     );
 
     expect(res.body.updated).toBe(1);
@@ -233,5 +235,158 @@ describe('POST /accounts/bulk-update', () => {
       .post('/accounts/bulk-update')
       .attach('file', Buffer.from(HEADER, 'utf8'), 'u.csv');
     expect(anon.status).toBe(401);
+  });
+});
+
+
+/**
+ * The generalised edit: any descriptive column, keyed on circuit ID.
+ * Today it is Sector; tomorrow it is something else, so the field list is a
+ * registry rather than three hard-coded columns.
+ */
+describe('POST /accounts/bulk-update — any descriptive column', () => {
+  it('updates Sector, which is just another spelling of Industry', async () => {
+    const cookie = await adminCookie();
+    const acc = await seedAccount({ clientName: 'Valmet', circuitId: '1101133' });
+
+    const res = await upload(
+      cookie,
+      'Company,Circuit ID,Sector\nValmet Technologies,1101133,Manufacturing\n',
+    );
+
+    expect(res.body.updated).toBe(1);
+    const after = await prisma.account.findUniqueOrThrow({ where: { id: acc.id } });
+    expect(after.industryType).toBe('Manufacturing');
+  });
+
+  it('edits any of the descriptive fields, not just the original three', async () => {
+    const cookie = await adminCookie();
+    const acc = await seedAccount({ clientName: 'Before Co', circuitId: 'CKT-500' });
+
+    const res = await upload(
+      cookie,
+      'Circuit ID,Customer Name,Company,Email,Mobile,Contact Person,Address,GST No,Current Plan,Account Manager,User Name,IP Details,Customer Code\n' +
+        'CKT-500,After Co,After Pvt Ltd,a@b.com,9000000000,Mr Ravi,Plot 19 Chakan,27AAIFD5398J1ZV,ILL 100M,Jayant Mali,acme_chakan,10.1.1.1,GAZ-999\n',
+    );
+
+    expect(res.body.updated).toBe(1);
+    const a = await prisma.account.findUniqueOrThrow({ where: { id: acc.id } });
+    expect(a.clientName).toBe('After Co');
+    expect(a.companyName).toBe('After Pvt Ltd');
+    expect(a.email).toBe('a@b.com');
+    expect(a.mobileNumber).toBe('9000000000');
+    expect(a.contactPersonName).toBe('Mr Ravi');
+    expect(a.address).toBe('Plot 19 Chakan');
+    expect(a.gstNumber).toBe('27AAIFD5398J1ZV');
+    expect(a.currentPlan).toBe('ILL 100M');
+    expect(a.accountManager).toBe('Jayant Mali');
+    expect(a.userName).toBe('acme_chakan');
+    expect(a.ipDetails).toBe('10.1.1.1');
+    expect(a.customerCode).toBe('GAZ-999');
+  });
+
+  it('REFUSES to touch the money and lifecycle columns, and says which it skipped', async () => {
+    const cookie = await adminCookie();
+    const acc = await seedAccount({
+      clientName: 'Governed',
+      circuitId: 'CKT-600',
+      currentArc: 120000,
+      bandwidthMbps: 50,
+      contractStatus: 'ACTIVE',
+      kittyType: 'BASE',
+    });
+
+    const res = await upload(
+      cookie,
+      'Circuit ID,Sector,ARC,Bandwidth,Status,Kitty,Onboarding Date\n' +
+        'CKT-600,Pharma,999999,500,TERMINATED,NEW,2020-01-01\n',
+    );
+
+    // The one editable column lands…
+    expect(res.body.updated).toBe(1);
+    const a = await prisma.account.findUniqueOrThrow({ where: { id: acc.id } });
+    expect(a.industryType).toBe('Pharma');
+    // …and nothing that drives revenue or the churn workflow moves.
+    expect(Number(a.currentArc)).toBe(120000);
+    expect(a.bandwidthMbps).toBe(50);
+    expect(a.contractStatus).toBe('ACTIVE');
+    expect(a.kittyType).toBe('BASE');
+
+    // And the operator is told, rather than left assuming it worked.
+    expect(res.body.ignoredColumns).toEqual(
+      expect.arrayContaining(['ARC', 'Bandwidth', 'Status', 'Kitty', 'Onboarding Date']),
+    );
+  });
+
+  it('reports columns it does not recognise at all', async () => {
+    const cookie = await adminCookie();
+    await seedAccount({ clientName: 'Unknown cols', circuitId: 'CKT-610' });
+
+    const res = await upload(
+      cookie,
+      'Circuit ID,Sector,Renewal Owner,Random Notes\nCKT-610,IT,Someone,blah\n',
+    );
+
+    expect(res.body.updated).toBe(1);
+    expect(res.body.ignoredColumns).toEqual(
+      expect.arrayContaining(['Renewal Owner', 'Random Notes']),
+    );
+  });
+
+  it('does not list the matching key or the edited columns as ignored', async () => {
+    const cookie = await adminCookie();
+    await seedAccount({ clientName: 'Clean', circuitId: 'CKT-620' });
+
+    const res = await upload(cookie, 'Circuit ID,Customer Name,Sector\nCKT-620,Clean,IT\n');
+    expect(res.body.ignoredColumns).toEqual([]);
+  });
+
+  it('swallows a whole re-uploaded export: only the cells that differ count as updates', async () => {
+    const cookie = await adminCookie();
+    await seedAccount({
+      clientName: 'Steady',
+      circuitId: 'CKT-700',
+      companyName: 'Steady Pvt Ltd',
+      city: 'Pune',
+      currentArc: 300000,
+    });
+
+    // Same sheet the export produces — everything identical except Sector.
+    const res = await upload(
+      cookie,
+      'Customer Name,Company,Circuit ID,City,ARC,Industry\n' +
+        'Steady,Steady Pvt Ltd,CKT-700,Pune,300000,Logistics\n',
+    );
+
+    expect(res.body.updated).toBe(1);
+    expect(res.body.updatedAccounts[0].changes).toEqual([
+      { field: 'industryType', from: null, to: 'Logistics' },
+    ]);
+  });
+
+  it('still refuses a row with a circuit ID but no editable column', async () => {
+    const cookie = await adminCookie();
+    await seedAccount({ clientName: 'Nothing', circuitId: 'CKT-800' });
+
+    const res = await upload(cookie, 'Circuit ID,ARC,Status\nCKT-800,500,ACTIVE\n');
+    expect(res.body.updated).toBe(0);
+    expect(res.body.skipped).toBe(1);
+    expect(res.body.errors[0].kind).toBe('missing_field');
+  });
+
+  it('audits each changed field with its own entry, whatever the field is', async () => {
+    const cookie = await adminCookie();
+    const acc = await seedAccount({ clientName: 'Audited2', circuitId: 'CKT-810' });
+
+    await upload(
+      cookie,
+      'Circuit ID,Sector,Account Manager,GST No\nCKT-810,IT,Jayant,27AAIFD5398J1ZV\n',
+    );
+
+    const logs = await prisma.auditLog.findMany({
+      where: { entityType: 'Account', entityId: acc.id, action: 'UPDATE_FIELD' },
+    });
+    const fields = logs.map((l) => (l.payload as { field: string }).field).sort();
+    expect(fields).toEqual(['accountManager', 'gstNumber', 'industryType']);
   });
 });

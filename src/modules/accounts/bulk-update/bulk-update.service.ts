@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../../prisma.js';
-import { parseWorkbook } from '../import/parse-workbook.js';
+import { parseWorkbook, type ParsedRow } from '../import/parse-workbook.js';
 
 /**
  * Enrich customers SAM ALREADY HOLDS from a spreadsheet: zone (`circle`),
@@ -18,9 +18,59 @@ import { parseWorkbook } from '../import/parse-workbook.js';
  * so a partially-filled sheet can be uploaded safely.
  */
 
-/** The only fields this endpoint is allowed to touch. */
-const UPDATABLE = ['circle', 'city', 'industryType'] as const;
-type UpdatableField = (typeof UPDATABLE)[number];
+/**
+ * The fields this endpoint may write, and what to call them on screen.
+ *
+ * A registry rather than a hard-coded trio: the sheet decides which of these
+ * it carries, so "bulk-set the sector today, something else tomorrow" needs
+ * no code change. Adding a field later is one line here — plus a matching
+ * header synonym in header-map.ts so the column is recognised.
+ *
+ * All of them are plain descriptive strings. What is deliberately NOT here:
+ *
+ *   currentArc, startOfPeriodArc, bandwidthMbps, contractStatus,
+ *   kittyType, onboardingDate, samOwner
+ *
+ * Those drive the two-kitty dashboards, the revenue waterfall and the
+ * churn workflow, and ARC/bandwidth changes are supposed to travel through
+ * the commercial-change gate with its documents and approvals. An admin can
+ * still edit any of them one customer at a time (PATCH /accounts/:id), where
+ * it is a deliberate act against a visible diff. A stray column in a
+ * 791-row spreadsheet is not that, and it would rewrite the revenue numbers
+ * with nobody noticing. Columns from that list are reported back as
+ * `ignoredColumns` instead of being silently dropped.
+ */
+const EDITABLE_FIELDS = {
+  clientName: 'Customer Name',
+  companyName: 'Company',
+  customerCode: 'Customer Code',
+  leadId: 'Lead ID',
+  externalCrmId: 'CRM ID',
+  email: 'Email',
+  mobileNumber: 'Mobile',
+  contactPersonName: 'Contact Person',
+  address: 'Address',
+  city: 'City',
+  circle: 'Zone',
+  industryType: 'Industry / Sector',
+  gstNumber: 'GST No',
+  currentPlan: 'Current Plan',
+  accountManager: 'Account Manager',
+  userName: 'User Name',
+  ipDetails: 'IP Details',
+} as const;
+
+export type UpdatableField = keyof typeof EDITABLE_FIELDS;
+export const FIELD_LABEL: Record<UpdatableField, string> = EDITABLE_FIELDS;
+const UPDATABLE = Object.keys(EDITABLE_FIELDS) as UpdatableField[];
+
+/**
+ * Columns that identify the row rather than change it. Circuit ID is the
+ * matching key — rewriting it in the same upload that matches on it would
+ * be incoherent — and the SAM columns are an assignment, which has its own
+ * screen and its own audit action.
+ */
+const MATCHING_COLUMNS = new Set(['circuitId', 'samEmail', 'samName']);
 
 export type FieldChange = {
   field: UpdatableField;
@@ -61,6 +111,13 @@ export type BulkUpdateSummary = {
   skipped: number;
   updatedAccounts: BulkUpdatePreview[];
   errors: BulkUpdateError[];
+  /**
+   * Headers present in the sheet that this endpoint will not write —
+   * governed fields (ARC, Status, …) and columns it does not recognise.
+   * Reported so a re-uploaded export cannot leave the operator believing
+   * every column landed. Spelled as the sheet spelled them.
+   */
+  ignoredColumns: string[];
 };
 
 type Requester = { id: string; ipAddress?: string | null; userAgent?: string | null };
@@ -164,10 +221,12 @@ export const bulkUpdateService = {
         reason: e.reason,
         kind: 'invalid_value' as const,
       })),
+      ignoredColumns: [],
     };
     summary.skipped += parseErrors.length;
 
     const index = await loadIndex();
+    summary.ignoredColumns = collectIgnoredColumns(rows);
 
     for (const row of rows) {
       const { circuitId, clientName } = row.canonical;
@@ -188,14 +247,19 @@ export const bulkUpdateService = {
       // said something. parseWorkbook has already dropped "NA"/"-" cells.
       const incoming: Partial<Record<UpdatableField, string>> = {};
       for (const field of UPDATABLE) {
-        const value = row.canonical[field]?.trim();
+        // String() because a column like Customer Code can arrive as a
+        // number when the sheet stored it unquoted.
+        const raw = row.canonical[field];
+        const value = raw === undefined || raw === null ? '' : String(raw).trim();
         if (value) incoming[field] = value;
       }
 
       if (Object.keys(incoming).length === 0) {
         summary.errors.push({
           rowNumber: row.rowNumber,
-          reason: 'No zone, city or industry value on this row — nothing to update.',
+          reason:
+            'No editable column has a value on this row — nothing to update. ' +
+            'Governed columns like ARC and Status are not written by this upload.',
           kind: 'missing_field',
           clientName: clientName ?? null,
           circuitId: circuitId ?? null,
@@ -245,9 +309,14 @@ async function applyToAccount(
   requester: Requester,
 ): Promise<{ clientName: string; circuitId: string | null; changes: FieldChange[] }> {
   return prisma.$transaction(async (tx) => {
+    // Read every editable field plus the two the report identifies the row
+    // by, so the `from` in each diff is the value actually replaced.
     const before = await tx.account.findUniqueOrThrow({
       where: { id: accountId },
-      select: { clientName: true, circuitId: true, circle: true, city: true, industryType: true },
+      select: {
+        circuitId: true,
+        ...(Object.fromEntries(UPDATABLE.map((f) => [f, true])) as Record<UpdatableField, true>),
+      },
     });
 
     const data: Record<string, string> = {};
@@ -255,7 +324,7 @@ async function applyToAccount(
     for (const field of UPDATABLE) {
       const next = incoming[field];
       if (next === undefined) continue;
-      const prev = before[field];
+      const prev = (before as Record<UpdatableField, string | null>)[field];
       if (prev === next) continue;
       data[field] = next;
       changes.push({ field, from: prev ?? null, to: next });
@@ -286,3 +355,40 @@ async function applyToAccount(
     return { clientName: before.clientName, circuitId: before.circuitId, changes };
   });
 }
+
+/**
+ * Which of the sheet's headers this upload will not write.
+ *
+ * parseWorkbook has already split each row in two: `canonical` holds
+ * columns it mapped to a known Account field, `metadata` holds the ones it
+ * did not recognise at all. A canonical key that is neither editable nor a
+ * matching column is a governed field (ARC, Status, Bandwidth …); every
+ * metadata key is an unknown column. Both are worth telling the operator
+ * about, under the header spelling they actually used.
+ */
+function collectIgnoredColumns(rows: ParsedRow[]): string[] {
+  const editable = new Set<string>(UPDATABLE);
+  const ignored = new Set<string>();
+
+  for (const row of rows) {
+    for (const key of Object.keys(row.canonical)) {
+      if (editable.has(key) || MATCHING_COLUMNS.has(key)) continue;
+      ignored.add(CANONICAL_COLUMN_LABEL[key] ?? key);
+    }
+    for (const header of Object.keys(row.metadata)) ignored.add(header);
+  }
+  return [...ignored];
+}
+
+/**
+ * Display names for the non-editable canonical fields, so the report reads
+ * "ARC" rather than "currentArc". Only the ones the export emits need an
+ * entry; anything else falls back to the field name.
+ */
+const CANONICAL_COLUMN_LABEL: Record<string, string> = {
+  currentArc: 'ARC',
+  bandwidthMbps: 'Bandwidth',
+  contractStatus: 'Status',
+  kittyType: 'Kitty',
+  onboardingDate: 'Onboarding Date',
+};

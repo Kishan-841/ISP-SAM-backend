@@ -137,6 +137,8 @@ model Account {
 
   commercialChanges CommercialChange[]
   meetings          Meeting[]
+  supportTickets    SupportTicket[]
+  ticketSummary     AccountTicketSummary?
 
   @@index([kittyType])
   @@index([samOwnerId])
@@ -386,6 +388,113 @@ model MspLeadDispatch {
 /// Where a polling integration left off. One row per cursor, keyed by name
 /// (e.g. 'msp_last_synced_at'). The value is the remote server's own clock —
 /// never ours — so a clock skew between us and them can't skip changes.
+// ─────────────────────────────────────────────────────────────────────────
+// Support tickets, pulled from the retention platform
+// (retention.gazonindia.com/corporate/api/v1/sam).
+//
+// Read-only mirror. SAM never writes back — the retention team owns these
+// records, so everything here is a cache that the sync job refreshes and
+// that the UI reads. Nothing in SAM should treat a ticket as its own.
+//
+// Why a cache and not live calls: their API requires user_id or circuit_id
+// on every /tickets request, so there is no "give me everything that
+// changed" sweep. One call per customer means ~742 calls at 60/min — fine
+// as a 30-minute background pass, impossible to do while a page loads.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// One support ticket as the retention platform holds it.
+model SupportTicket {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// Their id, e.g. "COMP260806332822". The idempotency key for the sync.
+  complaintNo String @unique @map("complaint_no")
+
+  /// The account this ticket was matched to. Null when the circuit/user is
+  /// not a SAM customer — kept rather than dropped so the mismatch is
+  /// visible and fixable instead of silently invisible.
+  accountId String?  @map("account_id") @db.Uuid
+  account   Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+
+  /// The keys as THEY sent them, kept verbatim so a later re-match (after a
+  /// circuit id is corrected in SAM) needs no second API call.
+  circuitId    String? @map("circuit_id")
+  userId       String? @map("user_id")
+  /// Their spelling of the customer. Never shown in place of SAM's own
+  /// clientName — only to explain an unmatched ticket.
+  customerName String? @map("customer_name")
+
+  status   String
+  /// Their own boolean. Trusted over parsing `status`, which is free text.
+  isOpen   Boolean @map("is_open")
+  priority String?
+
+  category String?
+  natureOf String? @map("nature_of")
+  typeOf   String? @map("type_of")
+
+  description String?
+  assignedTo  String? @map("assigned_to")
+  addedBy     String? @map("added_by")
+
+  /// Their timestamps carry no timezone; see RETENTION_TIMEZONE in the client.
+  raisedAt      DateTime  @map("raised_at") @db.Timestamptz(6)
+  lastUpdatedAt DateTime? @map("last_updated_at") @db.Timestamptz(6)
+  closedAt      DateTime? @map("closed_at") @db.Timestamptz(6)
+  ageHours      Float?    @map("age_hours")
+  tatHours      Float?    @map("tat_hours")
+
+  grievance  Boolean @default(false)
+  /// Their `repeat` block verbatim (repeat_7d, reopened, duplicate_of, …).
+  /// Json because it is theirs to change and we only display it.
+  repeatInfo Json?   @map("repeat_info")
+  riskLevel  String? @map("risk_level")
+
+  syncedAt DateTime @default(now()) @map("synced_at") @db.Timestamptz(6)
+
+  @@index([accountId, isOpen])
+  @@index([circuitId])
+  @@index([lastUpdatedAt])
+  @@map("support_tickets")
+}
+
+/// Per-customer rollup from GET /circuits — counts and the commercial facts
+/// the retention platform knows. One row per account, replaced each sync.
+///
+/// Stored separately from SupportTicket because it is cheap (one call gives
+/// every count) and stays correct even for customers whose full ticket
+/// history we have not pulled.
+model AccountTicketSummary {
+  accountId String  @id @map("account_id") @db.Uuid
+  account   Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  openCount     Int @default(0) @map("open_count")
+  last30dCount  Int @default(0) @map("last_30d_count")
+  lifetimeCount Int @default(0) @map("lifetime_count")
+
+  lastRaisedAt DateTime? @map("last_raised_at") @db.Timestamptz(6)
+
+  /// Their view of the circuit — informational, never written onto Account.
+  /// SAM's own plan/bandwidth/zone stay the source of truth for SAM.
+  theirPlan          String?   @map("their_plan")
+  theirBandwidthMbps Float?    @map("their_bandwidth_mbps")
+  theirPriority      String?   @map("their_priority")
+  theirZone          String?   @map("their_zone")
+  accountManager     String?   @map("account_manager")
+  riskLevel          String?   @map("risk_level")
+  riskUrgency        Int?      @map("risk_urgency")
+  activationDate     DateTime? @map("activation_date") @db.Date
+  expiryDate         DateTime? @map("expiry_date") @db.Date
+
+  /// Null until the first successful pull; set on every success. A stale
+  /// value is how the UI knows not to present counts as current.
+  syncedAt  DateTime? @map("synced_at") @db.Timestamptz(6)
+  /// Last failure reason, cleared on success. Surfaced to ADMIN only.
+  syncError String?   @map("sync_error")
+
+  @@index([openCount])
+  @@map("account_ticket_summaries")
+}
+
 model SyncCursor {
   key       String   @id
   value     String

@@ -2,6 +2,8 @@ import express, { type Request } from 'express';
 import cookieParser from 'cookie-parser';
 import { errorHandler } from './middlewares/error-handler.js';
 import { accountsRouter } from './modules/accounts/accounts.routes.js';
+import { ticketsRouter } from './modules/tickets/tickets.routes.js';
+import { startRetentionSync } from './modules/tickets/ticket-sync.job.js';
 import { auditRouter } from './modules/audit/audit.routes.js';
 import { authRouter } from './modules/auth/auth.routes.js';
 import { commercialChangesRouter } from './modules/commercial-changes/commercial-changes.routes.js';
@@ -47,6 +49,7 @@ app.use('/dashboard', dashboardRouter);
 app.use('/feedback', feedbackRouter);
 app.use('/users', usersRouter);
 app.use('/accounts', accountsRouter);
+app.use('/tickets', ticketsRouter);
 app.use('/audit-logs', auditRouter);
 app.use('/commercial-changes', commercialChangesRouter);
 app.use('/leads', leadsRouter);
@@ -69,6 +72,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   // MSP CRM doesn't push lead statuses to us, so we poll. Started here rather
   // than at module scope so importing `app` (tests, scripts) starts no timers.
   startMspLeadSync();
+  startRetentionSync();
 }
 
 export default app;

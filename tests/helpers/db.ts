@@ -5,6 +5,8 @@ import { prisma } from '../../src/prisma.js';
 export async function resetDb() {
   await prisma.auditLog.deleteMany();
   await prisma.feedback.deleteMany();
+  await prisma.supportTicket.deleteMany();
+  await prisma.accountTicketSummary.deleteMany();
   await prisma.commercialChange.deleteMany();
   await prisma.meeting.deleteMany();
   await prisma.account.deleteMany();

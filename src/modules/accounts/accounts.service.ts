@@ -72,6 +72,26 @@ export type OwnerFilter = 'mine' | 'unassigned' | 'team' | 'all';
 
 const ACCOUNT_INCLUDE = {
   samOwner: { select: { id: true, name: true, email: true, role: true } },
+  /**
+   * Risk and open-ticket counts, mirrored from the retention platform and
+   * keyed to the account by circuit id (username as fallback) — see
+   * ticket-sync.service.ts. Carried on the list so a SAM can tell a
+   * critical customer from a routine one without opening each row.
+   *
+   * `syncedAt` null means we have never successfully read this customer:
+   * the zeros are placeholders, not a clean bill of health, and the UI has
+   * to say so rather than render "Low".
+   */
+  ticketSummary: {
+    select: {
+      riskLevel: true,
+      riskUrgency: true,
+      openCount: true,
+      last30dCount: true,
+      lifetimeCount: true,
+      syncedAt: true,
+    },
+  },
 } as const;
 
 // Note: `currentArc` is Prisma `Decimal` and JSON-serialises as a string.

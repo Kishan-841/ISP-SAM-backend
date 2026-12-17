@@ -146,32 +146,41 @@ async function loadTargets(accountIds?: string[]): Promise<Target[]> {
 /**
  * Which of these circuits already belong to an account other than `self`.
  *
- * Asked fresh at the moment of claiming rather than from a map loaded at
- * the start of the pass: a pass takes about fifteen minutes, and a circuit
- * id can be edited in that time — through the customer edit screen or the
- * bulk-update upload. A stale "nobody owns this" is exactly how the
- * circuit gets claimed by the wrong customer.
+ * Two rules, learned the hard way, and they pull against each other:
  *
- * Raw SQL because the comparison has to be lower(btrim(...)) on BOTH
- * sides. Prisma's `in` is exact, and an owner missed by an exact match
- * looks unowned — which is the same leak with extra steps.
+ *  - Ask FRESH, at the moment of claiming. A pass takes about fifteen
+ *    minutes and a circuit id can be edited inside that window, through
+ *    the customer edit screen or the bulk-update upload. A snapshot taken
+ *    at the start saying "nobody owns this" is how the wrong customer
+ *    ends up claiming it.
+ *
+ *  - Normalise in exactly ONE place. Comparing in SQL and again in JS
+ *    means two normalisers that must agree forever, and they do not:
+ *    Postgres btrim() strips spaces, while JS trim() also strips tabs,
+ *    newlines and non-breaking spaces, and lower() is locale-dependent
+ *    where toLowerCase() is not. An owner the query fails to match looks
+ *    unowned — the same leak, reached by a different route.
+ *
+ * So the query is deliberately dumb: every account that holds a circuit
+ * id, which is a few hundred narrow rows. circuitKey() then decides, once,
+ * in one language.
  */
 async function foreignCircuits(circuitIds: string[], self: string): Promise<Set<string>> {
-  const keys = circuitIds.map(circuitKey).filter((k) => k.length > 0);
-  if (keys.length === 0) return new Set();
+  const wanted = new Set(circuitIds.map(circuitKey).filter((k) => k.length > 0));
+  if (wanted.size === 0) return new Set();
 
-  const rows = await prisma.$queryRaw<Array<{ id: string; key: string }>>`
-    SELECT id, lower(btrim(circuit_id)) AS key
-      FROM accounts
-     WHERE circuit_id IS NOT NULL
-       AND lower(btrim(circuit_id)) = ANY(${keys})
-  `;
+  const rows = await prisma.account.findMany({
+    where: { circuitId: { not: null } },
+    select: { id: true, circuitId: true },
+  });
 
   const foreign = new Set<string>();
-  for (const r of rows) {
-    // Ambiguous ownership (two accounts, same circuit) fails closed: it is
-    // foreign to everyone, so nobody claims its tickets.
-    if (r.id !== self) foreign.add(r.key);
+  for (const row of rows) {
+    const key = circuitKey(row.circuitId);
+    if (!wanted.has(key)) continue;
+    // Ambiguous ownership (two accounts, one circuit) is foreign to
+    // everyone, so nobody claims its tickets.
+    if (row.id !== self) foreign.add(key);
   }
   return foreign;
 }

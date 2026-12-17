@@ -522,3 +522,21 @@ describe('ownership is re-checked at claim time', () => {
     expect(owner.id).toBeTruthy();
   });
 });
+
+describe('circuit ownership survives whitespace Postgres btrim would keep', () => {
+  it('matches an owner whose circuit id carries a trailing tab', async () => {
+    // btrim() strips spaces; JS trim() also strips tabs and newlines. When
+    // the owner lookup normalised in SQL and the comparison in JS, a tab
+    // made the owner invisible and its circuit claimable.
+    const owner = await seedAccount({ clientName: 'Tabbed owner', circuitId: 'TAB-1\t' });
+    const asker = await seedAccount({ clientName: 'Asker', circuitId: 'bad/id', userName: 'u-tab' });
+    stub.seedCircuit({ circuitId: 'TAB-1', userId: 'u-tab', lifetimeCount: 1 });
+    stub.seedTicket({ complaintNo: 'TAB-T', circuitId: 'TAB-1', userId: 'u-tab' });
+
+    const out = await runRetentionSyncOnce({ accountIds: [asker.id] });
+    expect(out.ticketsRejected).toBeGreaterThan(0);
+    const t = await prisma.supportTicket.findUnique({ where: { complaintNo: 'TAB-T' } });
+    expect(t?.accountId ?? null).not.toBe(asker.id);
+    expect(owner.id).toBeTruthy();
+  });
+});

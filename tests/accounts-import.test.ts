@@ -174,7 +174,11 @@ describe('POST /accounts/import', () => {
     const list = await request(app).get('/accounts').set('Cookie', cookie);
     const acc = list.body.accounts.find((a: { leadId: string }) => a.leadId === 'LEAD-CLOSED');
     expect(acc).toBeDefined();
-    expect(acc.customerCode).toMatch(/^GAZ-\d{4}$/);
+    // Not \d{4}: the code comes from a Postgres sequence, which deleteMany
+    // does not reset, so it climbs past four digits on any long-lived test
+    // database and the assertion expires. The shape is what the generator
+    // actually promises.
+    expect(acc.customerCode).toMatch(/^GAZ-\d+$/);
     expect(acc.circuitId).toMatch(/^CKT-\d{4}$/);
   });
 

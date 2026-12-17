@@ -111,7 +111,10 @@ describe('retention sync', () => {
     await seedAccount({ clientName: 'Boom', circuitId: 'A1' });
     await seedAccount({ clientName: 'Fine', circuitId: 'B1' });
     stub.seedCircuit({ circuitId: 'B1', lifetimeCount: 0 });
-    stub.failNextWith = new RetentionHttpError(500, 'their server fell over');
+    // Non-retryable: a 400 is the same request failing the same way, so it
+    // fails once and the walk moves on. (The retryable case is covered in
+    // the rate-limiting block below.)
+    stub.failNextWith = new RetentionHttpError(400, 'user_id or circuit_id is required');
 
     const out = await runRetentionSyncOnce();
     expect(out.accountsWalked).toBe(2);
@@ -346,5 +349,104 @@ describe('remark parsing against their real field reuse', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+/**
+ * Attribution. These are the cases where a ticket could end up on the wrong
+ * customer — and because the read side scopes by account, a ticket on the
+ * wrong customer is a ticket shown to the wrong SAM.
+ */
+describe('retention sync attribution', () => {
+  it('does not claim other customers tickets from a username lookup', async () => {
+    // Two SAM customers, two circuits, one shared username on their side.
+    const mine = await seedAccount({ clientName: 'Mine', circuitId: 'bad/id', userName: 'shared_user' });
+    const theirs = await seedAccount({ clientName: 'Theirs', circuitId: 'C-OTHER' });
+
+    // The username lookup returns BOTH circuits.
+    stub.seedCircuit({ circuitId: 'C-MINE', userId: 'shared_user', lifetimeCount: 1 });
+    stub.seedCircuit({ circuitId: 'C-OTHER', userId: 'shared_user', lifetimeCount: 1 });
+    stub.seedTicket({ complaintNo: 'T-MINE', circuitId: 'C-MINE', userId: 'shared_user' });
+    stub.seedTicket({ complaintNo: 'T-OTHER', circuitId: 'C-OTHER', userId: 'shared_user' });
+
+    await runRetentionSyncOnce();
+
+    // The other customer's ticket must belong to the other customer.
+    const other = await prisma.supportTicket.findUnique({ where: { complaintNo: 'T-OTHER' } });
+    expect(other?.accountId).toBe(theirs.id);
+    expect(other?.accountId).not.toBe(mine.id);
+  });
+
+  it('never re-parents a ticket that already belongs to another customer', async () => {
+    const first = await seedAccount({ clientName: 'First', circuitId: 'C-1' });
+    stub.seedCircuit({ circuitId: 'C-1', userId: 'u1', lifetimeCount: 1 });
+    stub.seedTicket({ complaintNo: 'T-1', circuitId: 'C-1', userId: 'u1' });
+    await runRetentionSyncOnce();
+    expect((await prisma.supportTicket.findUnique({ where: { complaintNo: 'T-1' } }))?.accountId)
+      .toBe(first.id);
+
+    // A second customer now also reaches that same ticket.
+    const second = await seedAccount({ clientName: 'Second', circuitId: 'bad/id', userName: 'u1' });
+    const out = await runRetentionSyncOnce({ accountIds: [second.id] });
+
+    const after = await prisma.supportTicket.findUnique({ where: { complaintNo: 'T-1' } });
+    expect(after?.accountId).toBe(first.id);     // unchanged
+    expect(out.ticketsRejected).toBeGreaterThan(0);
+  });
+
+  it('ignores a ticket carrying a different username than the one we matched on', async () => {
+    // No usable circuit id, so the match is by username only.
+    const acc = await seedAccount({ clientName: 'By name', circuitId: 'bad/id', userName: 'u-me' });
+    stub.seedCircuit({ circuitId: 'C-5', userId: 'u-me', lifetimeCount: 2 });
+    stub.seedTicket({ complaintNo: 'MINE-5', circuitId: 'C-5', userId: 'u-me' });
+    // Their data puts a row for someone else on the same circuit.
+    stub.seedTicket({ complaintNo: 'NOT-MINE', circuitId: 'C-5', userId: 'u-someone-else' });
+
+    const out = await runRetentionSyncOnce();
+    expect(out.ticketsRejected).toBe(1);
+    expect(await prisma.supportTicket.findUnique({ where: { complaintNo: 'NOT-MINE' } })).toBeNull();
+    expect((await prisma.supportTicket.findUnique({ where: { complaintNo: 'MINE-5' } }))?.accountId)
+      .toBe(acc.id);
+  });
+
+  it('still fills in the owner on a ticket that has none', async () => {
+    const acc = await seedAccount({ clientName: 'Orphan fix', circuitId: 'C-9' });
+    await prisma.supportTicket.create({
+      data: { complaintNo: 'ORPHAN', status: 'Open', isOpen: true,
+              circuitId: 'C-9', raisedAt: new Date('2026-01-01T00:00:00Z') },
+    });
+    stub.seedCircuit({ circuitId: 'C-9', openCount: 1, lifetimeCount: 1 });
+    stub.seedTicket({ complaintNo: 'ORPHAN', circuitId: 'C-9', isOpen: true });
+
+    await runRetentionSyncOnce();
+    expect((await prisma.supportTicket.findUnique({ where: { complaintNo: 'ORPHAN' } }))?.accountId)
+      .toBe(acc.id);
+  });
+});
+
+describe('retention sync rate limiting', () => {
+  it('waits out a 429 instead of writing the customer off', async () => {
+    const acc = await seedAccount({ clientName: 'Throttled', circuitId: 'R-1' });
+    stub.seedCircuit({ circuitId: 'R-1', lifetimeCount: 1 });
+    stub.seedTicket({ complaintNo: 'R-T1', circuitId: 'R-1' });
+    // Their limit is per minute, so the first call is refused and the retry
+    // succeeds. Marking the customer failed would cost it a whole cycle.
+    stub.failNextWith = new RetentionHttpError(429, 'more than 60 requests in a minute');
+
+    const out = await runRetentionSyncOnce();
+    expect(out.accountsFailed).toBe(0);
+    expect(out.summariesUpdated).toBe(1);
+    expect((await prisma.accountTicketSummary.findUniqueOrThrow({ where: { accountId: acc.id } })).syncError)
+      .toBeNull();
+  });
+
+  it('does not retry a 400 — the same request fails the same way', async () => {
+    await seedAccount({ clientName: 'Bad request', circuitId: 'R-2' });
+    stub.seedCircuit({ circuitId: 'R-2', lifetimeCount: 1 });
+    stub.failNextWith = new RetentionHttpError(400, 'user_id or circuit_id is required');
+
+    const out = await runRetentionSyncOnce();
+    expect(out.accountsFailed).toBe(1);
+    expect(stub.circuitCalls).toBe(1);
   });
 });

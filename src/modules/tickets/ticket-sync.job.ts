@@ -26,7 +26,8 @@ async function tick(): Promise<void> {
     const out = await runRetentionSyncOnce();
     console.log(
       `[retention-sync] ${out.accountsWalked} customers, ${out.summariesUpdated} summaries, ` +
-        `${out.ticketsUpserted} tickets, ${out.notFound} unknown, ${out.accountsFailed} failed, ` +
+        `${out.ticketsUpserted} tickets, ${out.ticketsRejected} rejected, ` +
+        `${out.notFound} unknown, ${out.accountsFailed} failed, ` +
         `${out.apiCalls} api calls in ${((Date.now() - started) / 1000).toFixed(0)}s`,
     );
   } catch (err) {

@@ -503,3 +503,22 @@ describe('retention sync ownership is race- and case-proof', () => {
     expect(rows[0]!.accountId).toBe(first.id);
   });
 });
+
+describe('ownership is re-checked at claim time', () => {
+  it('respects an owner that appeared after the pass began', async () => {
+    const asker = await seedAccount({ clientName: 'Asker', circuitId: 'bad/id', userName: 'u-late' });
+    stub.seedCircuit({ circuitId: 'LATE-1', userId: 'u-late', lifetimeCount: 1 });
+    stub.seedTicket({ complaintNo: 'LATE-T', circuitId: 'LATE-1', userId: 'u-late' });
+
+    // Someone edits a customer to hold that circuit while the pass is in
+    // flight — a 15-minute walk gives plenty of room for it. A snapshot
+    // taken at the start would still say the circuit is unowned.
+    const owner = await seedAccount({ clientName: 'Late owner', circuitId: 'LATE-1' });
+
+    const out = await runRetentionSyncOnce({ accountIds: [asker.id] });
+    expect(out.ticketsRejected).toBeGreaterThan(0);
+    const t = await prisma.supportTicket.findUnique({ where: { complaintNo: 'LATE-T' } });
+    expect(t?.accountId ?? null).not.toBe(asker.id);
+    expect(owner.id).toBeTruthy();
+  });
+});

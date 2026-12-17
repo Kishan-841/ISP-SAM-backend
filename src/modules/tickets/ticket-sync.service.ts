@@ -143,20 +143,37 @@ async function loadTargets(accountIds?: string[]): Promise<Target[]> {
   }));
 }
 
-/** circuit id (normalised) → the account that holds it. */
-async function loadCircuitOwners(): Promise<Map<string, string>> {
-  const rows = await prisma.account.findMany({
-    where: { circuitId: { not: null } },
-    select: { id: true, circuitId: true },
-  });
-  const map = new Map<string, string>();
+/**
+ * Which of these circuits already belong to an account other than `self`.
+ *
+ * Asked fresh at the moment of claiming rather than from a map loaded at
+ * the start of the pass: a pass takes about fifteen minutes, and a circuit
+ * id can be edited in that time — through the customer edit screen or the
+ * bulk-update upload. A stale "nobody owns this" is exactly how the
+ * circuit gets claimed by the wrong customer.
+ *
+ * Raw SQL because the comparison has to be lower(btrim(...)) on BOTH
+ * sides. Prisma's `in` is exact, and an owner missed by an exact match
+ * looks unowned — which is the same leak with extra steps.
+ */
+async function foreignCircuits(circuitIds: string[], self: string): Promise<Set<string>> {
+  const keys = circuitIds.map(circuitKey).filter((k) => k.length > 0);
+  if (keys.length === 0) return new Set();
+
+  const rows = await prisma.$queryRaw<Array<{ id: string; key: string }>>`
+    SELECT id, lower(btrim(circuit_id)) AS key
+      FROM accounts
+     WHERE circuit_id IS NOT NULL
+       AND lower(btrim(circuit_id)) = ANY(${keys})
+  `;
+
+  const foreign = new Set<string>();
   for (const r of rows) {
-    const key = circuitKey(r.circuitId);
-    // A circuit id held by two accounts is ambiguous; fail closed by
-    // leaving it owned by neither, so nobody claims its tickets.
-    if (key) map.set(key, map.has(key) ? '' : r.id);
+    // Ambiguous ownership (two accounts, same circuit) fails closed: it is
+    // foreign to everyone, so nobody claims its tickets.
+    if (r.id !== self) foreign.add(r.key);
   }
-  return map;
+  return foreign;
 }
 
 async function writeSummary(accountId: string, c: RetentionCircuit): Promise<void> {
@@ -322,10 +339,6 @@ async function fetchAllPages(
  */
 export async function runRetentionSyncOnce(opts: { accountIds?: string[] } = {}): Promise<SyncOutcome> {
   const client = getRetentionClient();
-  // Who owns which circuit, across the WHOLE book — not just the accounts
-  // being walked, because the circuit we must not claim may belong to an
-  // account outside this run.
-  const owners = await loadCircuitOwners();
   const pacer = new Pacer();
   const out: SyncOutcome = {
     accountsWalked: 0, summariesUpdated: 0, ticketsUpserted: 0,
@@ -400,16 +413,12 @@ export async function runRetentionSyncOnce(opts: { accountIds?: string[] } = {})
         ours = circuits.filter((c) => circuitKey(c.circuitId) === circuitKey(circuitId));
       } else {
         expect = { circuitId: null, userId };
-        // Looked up in a map built from every account with the SAME
-        // normalisation used here. A `findMany` with an exact `in` would
-        // miss an owner whose circuit id differs only by case — and a
-        // missed owner means claiming their circuit, which is the leak
-        // this check exists to prevent.
+        const foreign = await foreignCircuits(
+          circuits.map((c) => c.circuitId),
+          target.id,
+        );
         const before = ours.length;
-        ours = circuits.filter((c) => {
-          const owner = owners.get(circuitKey(c.circuitId));
-          return owner === undefined || owner === target.id;
-        });
+        ours = circuits.filter((c) => !foreign.has(circuitKey(c.circuitId)));
         out.ticketsRejected += before - ours.length;
       }
       for (const c of ours) {

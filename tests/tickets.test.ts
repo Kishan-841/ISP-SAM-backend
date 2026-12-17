@@ -450,3 +450,56 @@ describe('retention sync rate limiting', () => {
     expect(stub.circuitCalls).toBe(1);
   });
 });
+
+describe('retention sync ownership is race- and case-proof', () => {
+  it('matches an owner whose circuit id differs only by case', async () => {
+    // One circuit id in the live book carries uppercase. If the owner
+    // lookup is case-sensitive it finds nobody, and the circuit gets
+    // claimed by whoever asked — the leak this check exists to stop.
+    const owner = await seedAccount({ clientName: 'Owner', circuitId: 'CKT-0009' });
+    const asker = await seedAccount({ clientName: 'Asker', circuitId: 'bad/id', userName: 'u-shared' });
+
+    // Their platform answers the username lookup with the owner's circuit,
+    // spelled lowercase.
+    stub.seedCircuit({ circuitId: 'ckt-0009', userId: 'u-shared', lifetimeCount: 1 });
+    stub.seedTicket({ complaintNo: 'OWNED', circuitId: 'ckt-0009', userId: 'u-shared' });
+
+    const out = await runRetentionSyncOnce({ accountIds: [asker.id] });
+    expect(out.ticketsRejected).toBeGreaterThan(0);
+    const t = await prisma.supportTicket.findUnique({ where: { complaintNo: 'OWNED' } });
+    expect(t?.accountId ?? null).not.toBe(asker.id);
+    expect(owner.id).toBeTruthy();
+  });
+
+  it('leaves a circuit claimed by nobody when two accounts hold it', async () => {
+    // Ambiguous ownership fails closed rather than guessing.
+    await seedAccount({ clientName: 'A', circuitId: 'DUP-1' });
+    await seedAccount({ clientName: 'B', circuitId: 'dup-1' });
+    const asker = await seedAccount({ clientName: 'Asker', circuitId: 'bad/id', userName: 'u-dup' });
+    stub.seedCircuit({ circuitId: 'DUP-1', userId: 'u-dup', lifetimeCount: 1 });
+    stub.seedTicket({ complaintNo: 'AMBIG', circuitId: 'DUP-1', userId: 'u-dup' });
+
+    const out = await runRetentionSyncOnce({ accountIds: [asker.id] });
+    expect(out.ticketsRejected).toBeGreaterThan(0);
+    expect(await prisma.supportTicket.findUnique({ where: { complaintNo: 'AMBIG' } })).toBeNull();
+  });
+
+  it('two concurrent passes cannot hand one ticket back and forth', async () => {
+    // The manual ADMIN sync and the 30-minute job can overlap. Running both
+    // at once must leave exactly one owner, not whichever wrote last.
+    const first = await seedAccount({ clientName: 'First', circuitId: 'RACE-1' });
+    const second = await seedAccount({ clientName: 'Second', circuitId: 'bad/id', userName: 'u-race' });
+    stub.seedCircuit({ circuitId: 'RACE-1', userId: 'u-race', lifetimeCount: 1 });
+    stub.seedTicket({ complaintNo: 'RACED', circuitId: 'RACE-1', userId: 'u-race' });
+
+    await Promise.all([
+      runRetentionSyncOnce({ accountIds: [first.id] }),
+      runRetentionSyncOnce({ accountIds: [second.id] }),
+    ]);
+
+    const rows = await prisma.supportTicket.findMany({ where: { complaintNo: 'RACED' } });
+    expect(rows).toHaveLength(1);
+    // Whoever won, it must be the account that actually owns the circuit.
+    expect(rows[0]!.accountId).toBe(first.id);
+  });
+});

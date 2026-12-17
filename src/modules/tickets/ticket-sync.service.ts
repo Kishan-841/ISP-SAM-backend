@@ -101,6 +101,13 @@ function usableUserId(value: string | null): string | null {
   return first && first.length > 0 ? first : null;
 }
 
+/** Normalised form used for every circuit-id comparison, on both sides of
+ *  every check. Doing it in one place is what stops the DB query and the
+ *  JS comparison from disagreeing about who owns a circuit. */
+function circuitKey(value: string | null | undefined): string {
+  return (value ?? '').trim().toLowerCase();
+}
+
 type Target = {
   id: string;
   circuitId: string | null;
@@ -134,6 +141,22 @@ async function loadTargets(accountIds?: string[]): Promise<Target[]> {
     openSeen: r.ticketSummary?.openCount ?? 0,
     everFetched: Boolean(r.ticketSummary?.syncedAt),
   }));
+}
+
+/** circuit id (normalised) → the account that holds it. */
+async function loadCircuitOwners(): Promise<Map<string, string>> {
+  const rows = await prisma.account.findMany({
+    where: { circuitId: { not: null } },
+    select: { id: true, circuitId: true },
+  });
+  const map = new Map<string, string>();
+  for (const r of rows) {
+    const key = circuitKey(r.circuitId);
+    // A circuit id held by two accounts is ambiguous; fail closed by
+    // leaving it owned by neither, so nobody claims its tickets.
+    if (key) map.set(key, map.has(key) ? '' : r.id);
+  }
+  return map;
 }
 
 async function writeSummary(accountId: string, c: RetentionCircuit): Promise<void> {
@@ -186,12 +209,11 @@ function belongsToAccount(
   t: RetentionTicket,
   expect: { circuitId: string | null; userId: string | null },
 ): boolean {
-  const norm = (v: string | null) => (v ?? '').trim().toLowerCase();
   // Matched by circuit: the ticket must carry that circuit.
-  if (expect.circuitId) return norm(t.circuitId) === norm(expect.circuitId);
+  if (expect.circuitId) return circuitKey(t.circuitId) === circuitKey(expect.circuitId);
   // Matched by username only (we had no usable circuit id): the ticket must
   // carry that username.
-  if (expect.userId) return norm(t.userId) === norm(expect.userId);
+  if (expect.userId) return circuitKey(t.userId) === circuitKey(expect.userId);
   return false;
 }
 
@@ -233,27 +255,35 @@ async function upsertTickets(
       syncedAt: new Date(),
     };
 
-    const existing = await prisma.supportTicket.findUnique({
-      where: { complaintNo: t.complaintNo },
-      select: { accountId: true },
+    // Claim atomically. A read-then-write leaves a window where the manual
+    // ADMIN sync and the 30-minute job can interleave and re-parent a
+    // ticket between them — the very thing the ownership check exists to
+    // stop. updateMany evaluates its WHERE and writes in one statement, so
+    // "unowned, or already ours" is checked at the moment of writing.
+    const claimed = await prisma.supportTicket.updateMany({
+      where: { complaintNo: t.complaintNo, OR: [{ accountId: null }, { accountId }] },
+      data: { ...data, accountId },
     });
-
-    // A ticket already owned by someone else is never re-parented. Doing so
-    // silently moves it between SAMs, and two accounts that both reach it
-    // would hand it back and forth on every pass.
-    if (existing?.accountId && existing.accountId !== accountId) {
-      rejected++;
+    if (claimed.count > 0) {
+      written++;
       continue;
     }
 
-    // complaint_no is unique, so a re-sent ticket updates in place. This is
-    // what makes an overlapping updated_since window harmless. accountId is
-    // set on create, and on update only to fill a null — never to change it.
-    await prisma.supportTicket.upsert({
-      where: { complaintNo: t.complaintNo },
-      create: { complaintNo: t.complaintNo, accountId, ...data },
-      update: existing?.accountId ? data : { ...data, accountId },
-    });
+    // Nothing matched: either the ticket is new, or it belongs to someone
+    // else. Creating decides which — the unique index on complaintNo is the
+    // referee, and it cannot race.
+    try {
+      await prisma.supportTicket.create({
+        data: { complaintNo: t.complaintNo, accountId, ...data },
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        // It exists and is owned by another customer.
+        rejected++;
+        continue;
+      }
+      throw err;
+    }
     written++;
   }
   return { written, rejected };
@@ -292,6 +322,10 @@ async function fetchAllPages(
  */
 export async function runRetentionSyncOnce(opts: { accountIds?: string[] } = {}): Promise<SyncOutcome> {
   const client = getRetentionClient();
+  // Who owns which circuit, across the WHOLE book — not just the accounts
+  // being walked, because the circuit we must not claim may belong to an
+  // account outside this run.
+  const owners = await loadCircuitOwners();
   const pacer = new Pacer();
   const out: SyncOutcome = {
     accountsWalked: 0, summariesUpdated: 0, ticketsUpserted: 0,
@@ -363,20 +397,19 @@ export async function runRetentionSyncOnce(opts: { accountIds?: string[] } = {})
       let expect: { circuitId: string | null; userId: string | null };
       if (matchedByCircuit && circuitId) {
         expect = { circuitId, userId: null };
-        ours = circuits.filter((c) => c.circuitId.trim().toLowerCase() === circuitId.toLowerCase());
+        ours = circuits.filter((c) => circuitKey(c.circuitId) === circuitKey(circuitId));
       } else {
         expect = { circuitId: null, userId };
-        const owners = await prisma.account.findMany({
-          where: { circuitId: { in: circuits.map((c) => c.circuitId) } },
-          select: { id: true, circuitId: true },
-        });
-        const foreign = new Set(
-          owners
-            .filter((o) => o.id !== target.id)
-            .map((o) => (o.circuitId ?? '').trim().toLowerCase()),
-        );
+        // Looked up in a map built from every account with the SAME
+        // normalisation used here. A `findMany` with an exact `in` would
+        // miss an owner whose circuit id differs only by case — and a
+        // missed owner means claiming their circuit, which is the leak
+        // this check exists to prevent.
         const before = ours.length;
-        ours = circuits.filter((c) => !foreign.has(c.circuitId.trim().toLowerCase()));
+        ours = circuits.filter((c) => {
+          const owner = owners.get(circuitKey(c.circuitId));
+          return owner === undefined || owner === target.id;
+        });
         out.ticketsRejected += before - ours.length;
       }
       for (const c of ours) {

@@ -215,16 +215,15 @@ export const meetingsController = {
     if (!user) return;
     const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
     const recentLimit = req.query.recent === 'true' ? 4 : undefined;
-    const meetings = await meetingsService.list({ accountId, recentLimit });
-    // SAM scoping: own customers, plus the prospect meetings they logged
-    // themselves (a prospect has no account, so the creator is the owner).
-    const filtered =
-      user.role === 'SAM'
-        ? meetings.filter((m) =>
-            m.account ? m.account.samOwnerId === user.id : m.createdBy === user.id,
-          )
-        : meetings;
-    res.json({ meetings: filtered });
+    // Scoping lives in the query now. Filtering here, after the service's
+    // LIMIT, meant a SAM only ever saw whichever of their meetings happened
+    // to fall inside the newest 100 org-wide.
+    const { meetings, total, truncated } = await meetingsService.list({
+      requester: user,
+      accountId,
+      recentLimit,
+    });
+    res.json({ meetings, total, truncated });
   },
 
   async getById(req: AuthedRequest, res: Response) {

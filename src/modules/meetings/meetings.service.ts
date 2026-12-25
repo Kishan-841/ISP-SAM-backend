@@ -169,6 +169,38 @@ export type PreviewMomEmailInput = {
   samPhone: string | null;
 };
 
+/**
+ * How many meetings one request may return. Generous, because the UI
+ * searches and filters client-side; when it is exceeded the response says
+ * so rather than pretending the page is everything.
+ */
+const LIST_LIMIT = 1000;
+
+/**
+ * Prisma `where` for the meetings a user may see.
+ *  - SAM: their own customers, plus prospect meetings they logged
+ *    themselves (a prospect has no account, so the creator is the owner).
+ *  - Everyone else: org-wide.
+ */
+function meetingScope(
+  requester: { id: string; role: string },
+  accountId?: string,
+): Prisma.MeetingWhereInput {
+  const base: Prisma.MeetingWhereInput = accountId ? { accountId } : {};
+  if (requester.role !== 'SAM') return base;
+  return {
+    AND: [
+      base,
+      {
+        OR: [
+          { account: { is: { samOwnerId: requester.id } } },
+          { accountId: null, createdBy: requester.id },
+        ],
+      },
+    ],
+  };
+}
+
 export const meetingsService = {
   async log(input: LogInput) {
     const account = await prisma.account.findUnique({ where: { id: input.accountId } });
@@ -208,26 +240,49 @@ export const meetingsService = {
     });
   },
 
-  async list(opts: { recentLimit?: number; accountId?: string } = {}) {
-    const meetings = await prisma.meeting.findMany({
-      where: opts.accountId ? { accountId: opts.accountId } : undefined,
-      orderBy: [{ scheduledAt: 'desc' }, { id: 'desc' }],
-      take: opts.recentLimit ?? 100,
-      include: {
-        account: {
-          select: {
-            id: true,
-            clientName: true,
-            companyName: true,
-            customerCode: true,
-            circuitId: true,
-            kittyType: true,
-            samOwnerId: true,
-            samOwner: { select: { id: true, name: true, email: true } },
+  /**
+   * Meetings the requester may see.
+   *
+   * Scoping happens HERE, in the query, not after the rows come back. It
+   * used to run in the controller: the database returned the newest 100
+   * meetings org-wide and JS then threw away everyone else's, so a SAM
+   * whose meetings were not in the global top 100 saw almost none of their
+   * own. Filtering after a LIMIT discards the wrong rows.
+   *
+   * `total` is the count of everything in scope, not the length of the
+   * page. The page used to report its own array length as the total, which
+   * is why a book of 628 meetings displayed as "100 total" and nobody
+   * noticed anything was missing.
+   */
+  async list(opts: {
+    requester: { id: string; role: string };
+    recentLimit?: number;
+    accountId?: string;
+  }) {
+    const where = meetingScope(opts.requester, opts.accountId);
+    const take = opts.recentLimit ?? LIST_LIMIT;
+    const [meetings, total] = await Promise.all([
+      prisma.meeting.findMany({
+        where,
+        orderBy: [{ scheduledAt: 'desc' }, { id: 'desc' }],
+        take,
+        include: {
+          account: {
+            select: {
+              id: true,
+              clientName: true,
+              companyName: true,
+              customerCode: true,
+              circuitId: true,
+              kittyType: true,
+              samOwnerId: true,
+              samOwner: { select: { id: true, name: true, email: true } },
+            },
           },
         },
-      },
-    });
+      }),
+      prisma.meeting.count({ where }),
+    ]);
     const userIds = Array.from(new Set(meetings.map((m) => m.createdBy)));
     const users = userIds.length
       ? await prisma.user.findMany({
@@ -236,10 +291,16 @@ export const meetingsService = {
         })
       : [];
     const userMap = new Map(users.map((u) => [u.id, u]));
-    return meetings.map((m) => ({
-      ...m,
-      createdByUser: userMap.get(m.createdBy) ?? null,
-    }));
+    return {
+      meetings: meetings.map((m) => ({
+        ...m,
+        createdByUser: userMap.get(m.createdBy) ?? null,
+      })),
+      total,
+      /** True when `total` exceeds what was returned, so the UI can say so
+       *  instead of quietly presenting a page as the whole book. */
+      truncated: total > meetings.length,
+    };
   },
 
   async getById(id: string) {

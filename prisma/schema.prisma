@@ -139,6 +139,7 @@ model Account {
   meetings          Meeting[]
   supportTickets    SupportTicket[]
   ticketSummary     AccountTicketSummary?
+  illDegradations   IllDegradation[]
 
   @@index([kittyType])
   @@index([samOwnerId])
@@ -493,6 +494,73 @@ model AccountTicketSummary {
 
   @@index([openCount])
   @@map("account_ticket_summaries")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// ILL degradations, pushed by FMS (fms.gazonindia.com).
+//
+// A degradation is a customer running WITHOUT their designed redundancy —
+// a dual-path circuit down to one path after a fibre cut. It is not an
+// outage: the customer is still up. FMS pushes one event when it starts
+// and one when it ends; `now` on the ending event says what replaced it
+// (ok, no_service, not_tracked).
+//
+// Read-only in SAM. FMS owns these records; this is a mirror the push
+// keeps current, and nothing here writes back.
+// ─────────────────────────────────────────────────────────────────────────
+model IllDegradation {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// FMS's own id, carried on every event about this degradation. The key
+  /// the push upserts on — `event_id` dedupes deliveries, this identifies
+  /// the thing being delivered.
+  fmsId Int @unique @map("fms_id")
+
+  /// 'open' | 'ended'.
+  state    String
+  /// What the customer is right now: degraded while open; afterwards ok,
+  /// no_service (the remaining path failed too — they are DOWN) or
+  /// not_tracked (circuit terminated or relabelled).
+  nowState String @map("now_state")
+
+  degradedSince DateTime  @map("degraded_since") @db.Timestamptz(6)
+  detectedAt    DateTime? @map("detected_at") @db.Timestamptz(6)
+  endedAt       DateTime? @map("ended_at") @db.Timestamptz(6)
+
+  /// As FMS sent them. circuit_id is empty when the port label has none,
+  /// which is also why the account match can fail.
+  circuitId     String? @map("circuit_id")
+  customerName  String? @map("customer_name")
+  priority      String?
+  designedPaths String? @map("designed_paths")
+  livePaths     String? @map("live_paths")
+  summary       String?
+  site          String?
+  switchName    String? @map("switch_name")
+  port          String?
+
+  /// Their `faults` and `incident` blocks, passed through — we display
+  /// them, we do not reason about them, and their shape is theirs to change.
+  faults   Json?
+  incident Json?
+
+  /// Matched on circuit id. Null when FMS sent none, or when no SAM
+  /// customer holds it — kept either way so the mismatch is visible.
+  accountId String?  @map("account_id") @db.Uuid
+  account   Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+
+  /// `sent_at` of the newest event applied. Guards against a retried
+  /// `started` landing after the `ended` and reopening a closed record —
+  /// FMS retries for up to 24 hours, so that ordering is reachable.
+  lastEventAt DateTime @map("last_event_at") @db.Timestamptz(6)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([accountId, state])
+  @@index([state, degradedSince])
+  @@index([circuitId])
+  @@map("ill_degradations")
 }
 
 model SyncCursor {

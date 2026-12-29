@@ -1,12 +1,30 @@
 import { Router } from 'express';
 import { integrationsController } from './integrations.controller.js';
 import { verifyCrmWebhook } from './crm-webhook.middleware.js';
+import { verifyFmsWebhook } from './fms-webhook.middleware.js';
+import { fmsDegradationsController } from './fms-degradations.controller.js';
 import { requireAuth, requireRole } from '../auth/auth.middleware.js';
 
 export const integrationsRouter = Router();
 
 // Inbound webhook — auth via HMAC, NOT JWT.
 const requireCrmSignature = verifyCrmWebhook();
+
+/**
+ * FMS ILL degradations. A different signing scheme from the CRM's — FMS
+ * signs the method, path, query, timestamp, nonce and a hash of the body —
+ * and a different secret, so it gets its own middleware.
+ *
+ * FMS must post straight here, NOT at sam.gazonindia.com. The path is part
+ * of what they sign, and the Next.js rewrite rewrites /api/fms/degradations
+ * to /fms/degradations, so a proxied request would arrive with a path that
+ * does not match the signature.
+ */
+integrationsRouter.post(
+  '/fms/degradations',
+  verifyFmsWebhook(),
+  fmsDegradationsController.receive,
+);
 
 integrationsRouter.post(
   '/crm/customer-activated',

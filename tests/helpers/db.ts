@@ -5,6 +5,12 @@ import { prisma } from '../../src/prisma.js';
 export async function resetDb() {
   await prisma.auditLog.deleteMany();
   await prisma.feedback.deleteMany();
+  // Never cleared before this: integration_events had accumulated across
+  // every run since the CRM webhook tests were written (766 rows in the
+  // test database), which silently poisoned any test that dedupes on
+  // externalEventId.
+  await prisma.integrationEvent.deleteMany();
+  await prisma.illDegradation.deleteMany();
   await prisma.supportTicket.deleteMany();
   await prisma.accountTicketSummary.deleteMany();
   await prisma.commercialChange.deleteMany();

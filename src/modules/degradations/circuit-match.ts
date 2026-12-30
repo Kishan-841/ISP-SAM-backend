@@ -33,16 +33,39 @@ export type CircuitMatch = { accountId: string | null; note: MatchNote | null };
 
 export type CircuitHolder = { id: string; circuitId: string | null };
 
+/** Normalised circuit key → the accounts holding it. */
+export type CircuitIndex = Map<string, string[]>;
+
+export function buildCircuitIndex(accounts: CircuitHolder[]): CircuitIndex {
+  const index: CircuitIndex = new Map();
+  for (const a of accounts) {
+    const key = circuitKey(a.circuitId);
+    if (!key) continue;
+    const bucket = index.get(key);
+    if (bucket) bucket.push(a.id);
+    else index.set(key, [a.id]);
+  }
+  return index;
+}
+
+/** Pure: decide a match against a prebuilt index. */
+export function matchInIndex(
+  circuitId: string | null | undefined,
+  index: CircuitIndex,
+): CircuitMatch {
+  const key = circuitKey(circuitId);
+  if (!key) return { accountId: null, note: 'no_circuit' };
+  const hits = index.get(key) ?? [];
+  if (hits.length === 1) return { accountId: hits[0]!, note: null };
+  return { accountId: null, note: hits.length === 0 ? 'none' : 'ambiguous' };
+}
+
 /** Pure: decide a match against an already-loaded set of accounts. */
 export function matchAgainst(
   circuitId: string | null | undefined,
   accounts: CircuitHolder[],
 ): CircuitMatch {
-  const key = circuitKey(circuitId);
-  if (!key) return { accountId: null, note: 'no_circuit' };
-  const hits = accounts.filter((a) => circuitKey(a.circuitId) === key);
-  if (hits.length === 1) return { accountId: hits[0]!.id, note: null };
-  return { accountId: null, note: hits.length === 0 ? 'none' : 'ambiguous' };
+  return matchInIndex(circuitId, buildCircuitIndex(accounts));
 }
 
 export function loadCircuitHolders(): Promise<CircuitHolder[]> {
@@ -57,39 +80,53 @@ export async function matchCircuit(circuitId: string | null): Promise<CircuitMat
 }
 
 /**
- * Re-check every degradation that has no customer.
+ * Re-check which customer every degradation belongs to.
  *
- * A degradation can arrive before SAM knows the circuit — FMS tracks
- * circuits SAM has not imported yet, and circuit ids get corrected by
- * import, bulk edit, manual edit and the CRM upsert. Without this, such a
- * row stays unmatched for ever: the SAM who owns the customer never sees
- * it, and it keeps appearing in the triage view of people who should no
- * longer be looking at it.
+ * Both directions matter, and only one of them is obvious:
  *
- * Done here rather than by hooking each of those four write paths, because
- * a fifth would be added one day and would silently not reconcile. Cheap:
- * it reads nothing when there is nothing unmatched.
+ * - A degradation can arrive BEFORE SAM knows the circuit. Without this
+ *   the row stays unmatched for ever: the SAM who owns the customer never
+ *   sees it, and it keeps appearing to whoever is triaging.
+ * - An account\'s circuit id can be CHANGED afterwards — it is editable on
+ *   the customer form and rewritten by the Excel import. A degradation
+ *   already attached then stays attached to a customer who no longer holds
+ *   that circuit, which is a stale authorisation: the wrong SAM keeps
+ *   seeing it, and the right one never does.
+ *
+ * So every row is re-derived from current accounts, not just the orphans.
+ *
+ * Done here rather than by hooking the write paths that can change a
+ * circuit id, because a new one would be added some day and would silently
+ * not reconcile. If this table ever grows past a few thousand rows it
+ * should move to a periodic job like the ticket sync; at that size the
+ * narrow projection below costs less than the round trip.
  *
  * Returns how many rows changed, for tests and logging.
  */
-export async function reconcileUnmatched(): Promise<number> {
-  const orphans = await prisma.illDegradation.findMany({
-    where: { accountId: null },
-    select: { id: true, circuitId: true, matchNote: true },
+export async function reconcileMatches(): Promise<number> {
+  const rows = await prisma.illDegradation.findMany({
+    select: { id: true, circuitId: true, accountId: true, matchNote: true },
   });
-  if (orphans.length === 0) return 0;
+  if (rows.length === 0) return 0;
 
-  const accounts = await loadCircuitHolders();
+  const index = buildCircuitIndex(await loadCircuitHolders());
   let changed = 0;
 
-  for (const o of orphans) {
-    const m = matchAgainst(o.circuitId, accounts);
-    if (m.accountId === null && m.note === o.matchNote) continue;
-    await prisma.illDegradation.update({
-      where: { id: o.id },
+  for (const r of rows) {
+    const m = matchInIndex(r.circuitId, index);
+    if (m.accountId === r.accountId && m.note === r.matchNote) continue;
+
+    // Compare-and-swap on the values this decision was made from. A
+    // concurrent request that already corrected the row wins and this one
+    // is a no-op, rather than writing a conclusion drawn from a state that
+    // has since moved. updateMany also matches zero rows instead of
+    // throwing when a row was deleted mid-loop, which would otherwise
+    // abandon every row after it.
+    const res = await prisma.illDegradation.updateMany({
+      where: { id: r.id, accountId: r.accountId, matchNote: r.matchNote },
       data: { accountId: m.accountId, matchNote: m.note },
     });
-    changed += 1;
+    changed += res.count;
   }
   return changed;
 }

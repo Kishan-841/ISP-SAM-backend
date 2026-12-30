@@ -179,6 +179,41 @@ describe('GET /degradations', () => {
     expect(after.body.degradations[0].customer.id).toBe(acc.id);
   });
 
+  it('detaches a degradation when the account\'s circuit is edited away', async () => {
+    // The mirror image of attaching late, and the one that is easy to
+    // miss: circuitId is editable on the customer form and rewritten by
+    // the Excel import. A degradation left attached to a customer who no
+    // longer holds the circuit keeps showing to the wrong SAM for ever.
+    const samA = await seedUser({ email: 'sa@x.com', role: 'SAM' });
+    const accA = await seedAccount({ clientName: 'Was Ours', samOwnerId: samA.id,
+      circuitId: 'C-MOVED' });
+    await seedDegradation({ accountId: accA.id, circuitId: 'C-MOVED', matchNote: null });
+
+    expect((await get(samA)).body.degradations).toHaveLength(1);
+
+    // Someone corrects the customer's circuit — it was never theirs.
+    await prisma.account.update({ where: { id: accA.id }, data: { circuitId: 'C-OTHER' } });
+
+    const after = await get(samA);
+    expect(after.body.degradations).toHaveLength(0);
+  });
+
+  it('moves a degradation to the customer who actually holds the circuit now', async () => {
+    const samA = await seedUser({ email: 'sa2@x.com', role: 'SAM' });
+    const samB = await seedUser({ email: 'sb2@x.com', role: 'SAM' });
+    const accA = await seedAccount({ clientName: 'A Co', samOwnerId: samA.id, circuitId: 'C-X' });
+    await seedDegradation({ accountId: accA.id, circuitId: 'C-X', matchNote: null });
+
+    // The circuit is reassigned to B's customer.
+    await prisma.account.update({ where: { id: accA.id }, data: { circuitId: 'C-A-REAL' } });
+    const accB = await seedAccount({ clientName: 'B Co', samOwnerId: samB.id, circuitId: 'C-X' });
+
+    expect((await get(samA)).body.degradations).toHaveLength(0);
+    const forB = await get(samB);
+    expect(forB.body.degradations).toHaveLength(1);
+    expect(forB.body.degradations[0].customer.id).toBe(accB.id);
+  });
+
   it('shows an ADMIN everything', async () => {
     const admin = await seedUser({ email: 'a@x.com', role: 'ADMIN' });
     const sam = await seedUser({ email: 's2@x.com', role: 'SAM' });

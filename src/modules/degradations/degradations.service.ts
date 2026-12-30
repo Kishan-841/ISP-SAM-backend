@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../../prisma.js';
 import { buildAccountScope, type DashboardRequester } from '../dashboard/dashboard.service.js';
-import { reconcileUnmatched } from './circuit-match.js';
+import { reconcileMatches } from './circuit-match.js';
 
 /**
  * Reading ILL degradations out of SAM's mirror of FMS.
@@ -135,7 +135,10 @@ function unmatchedScope(role: string): Prisma.IllDegradationWhereInput | null {
     // 'no_circuit' can both describe a customer on another team, and a
     // NULL note means nothing has classified the row at all. Listing what
     // is permitted fails closed when a new note is added later.
-    return { accountId: null, matchNote: 'none' };
+    // circuitId is belt-and-braces: a blank circuit is classified
+    // 'no_circuit' and already excluded, but ownership of a row without a
+    // circuit is undetermined and must never reach here by another route.
+    return { accountId: null, matchNote: 'none', circuitId: { not: null } };
   }
   return null;
 }
@@ -149,13 +152,18 @@ export async function listDegradations(opts: {
   rows: DegradationRow[];
   counts: { active: number; down: number; unmatched: number; total: number };
 }> {
-  // Re-check the unmatched ones first. A degradation can arrive before SAM
-  // knows the circuit, and the fix for that lands on the Account, not here.
-  // Fails soft: a reconcile problem must not take the list down.
+  // Re-derive who each degradation belongs to before deciding who may see
+  // it. A degradation can arrive before SAM knows the circuit, and an
+  // account's circuit id can change afterwards; either way the fix lands
+  // on the Account, not here.
+  let reconciled = true;
   try {
-    await reconcileUnmatched();
+    await reconcileMatches();
   } catch (err) {
-    console.error('[degradations] could not reconcile unmatched rows:', err);
+    // Must not take the list down — but the unmatched rows are now of
+    // unknown provenance, so the request continues with less, not more.
+    console.error('[degradations] could not reconcile matches:', err);
+    reconciled = false;
   }
 
   const accountScope = await buildAccountScope(opts.requester);
@@ -163,7 +171,15 @@ export async function listDegradations(opts: {
   // The scope a SAM is allowed to see at all, before any filter chip. An
   // unmatched degradation has no account to join through, so it is admitted
   // by role rather than by scope.
-  const unmatchedWhere = unmatchedScope(opts.requester.role);
+  // When reconciliation failed, the unmatched rows may be stale — a row
+  // marked 'none' could belong to a customer SAM has since learned about,
+  // on another team. The org-wide roles see every customer anyway, so only
+  // the SAM_HEAD view is narrowed, and it is narrowed rather than widened.
+  const unmatchedWhere = reconciled
+    ? unmatchedScope(opts.requester.role)
+    : ORG_WIDE_ROLES.includes(opts.requester.role)
+      ? unmatchedScope(opts.requester.role)
+      : null;
   const visible: Prisma.IllDegradationWhereInput = unmatchedWhere
     ? { OR: [{ account: { is: accountScope } }, unmatchedWhere] }
     : { account: { is: accountScope } };

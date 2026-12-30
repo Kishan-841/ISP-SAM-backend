@@ -1,0 +1,11 @@
+-- Why a degradation matched no customer.
+--
+-- 'none'      — no SAM customer holds this circuit at all.
+-- 'ambiguous' — more than one did, so we refused to guess. That is a data
+--               defect (circuit ids differing only by case or whitespace,
+--               which the unique index on the raw value does not prevent),
+--               and the colliding customers may belong to different teams.
+--
+-- Recorded at ingest so the read path never has to re-derive it, which is
+-- also how the SQL-vs-JS normalisation differential is avoided.
+ALTER TABLE "ill_degradations" ADD COLUMN "match_note" TEXT;

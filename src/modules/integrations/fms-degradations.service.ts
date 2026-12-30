@@ -41,19 +41,29 @@ const circuitKey = (v: string | null | undefined): string => (v ?? '').trim().to
  * The SAM customer holding this circuit.
  *
  * Case-insensitive on both sides via one function, because comparing in
- * SQL and again in JS is how an owner gets missed. Ambiguous (two
- * accounts, one circuit) resolves to null: better unmatched and visible
- * than attached to a coin-flip.
+ * SQL and again in JS is how an owner gets missed.
+ *
+ * Reports WHY it failed, not just that it did. Those two reasons are not
+ * equivalent: 'none' means no SAM customer holds the circuit, while
+ * 'ambiguous' means several did and we refused to coin-flip. Ambiguity is
+ * reachable even though accounts.circuit_id is unique, because the index
+ * is on the raw value while this compares trimmed and casefolded — so
+ * "1100183" and "1100183 " are two legal rows that collide here. The
+ * colliding customers can belong to different teams, which is why the
+ * distinction is kept rather than flattened to "unmatched".
  */
-async function matchAccount(circuitId: string | null): Promise<string | null> {
+async function matchAccount(
+  circuitId: string | null,
+): Promise<{ accountId: string | null; note: string | null }> {
   const key = circuitKey(circuitId);
-  if (!key) return null;
+  if (!key) return { accountId: null, note: 'none' };
   const rows = await prisma.account.findMany({
     where: { circuitId: { not: null } },
     select: { id: true, circuitId: true },
   });
   const hits = rows.filter((r) => circuitKey(r.circuitId) === key);
-  return hits.length === 1 ? hits[0]!.id : null;
+  if (hits.length === 1) return { accountId: hits[0]!.id, note: null };
+  return { accountId: null, note: hits.length === 0 ? 'none' : 'ambiguous' };
 }
 
 export async function applyFmsEvent(
@@ -86,7 +96,7 @@ export async function applyFmsEvent(
   });
   if (seen) return { outcome: 'DUPLICATE' };
 
-  const accountId = await matchAccount(circuitId);
+  const { accountId, note: matchNote } = await matchAccount(circuitId);
 
   const data = {
     state: str(d.state) ?? (type.endsWith('.ended') ? 'ended' : 'open'),
@@ -106,6 +116,7 @@ export async function applyFmsEvent(
     faults: (d.faults ?? Prisma.JsonNull) as Prisma.InputJsonValue,
     incident: (d.incident ?? Prisma.JsonNull) as Prisma.InputJsonValue,
     accountId,
+    matchNote,
     lastEventAt: sentAt,
   };
 

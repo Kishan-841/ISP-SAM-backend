@@ -75,6 +75,44 @@ describe('GET /degradations', () => {
     expect(asHead.body.counts.unmatched).toBe(1);
   });
 
+  it('hides an AMBIGUOUS match from a SAM_HEAD but shows it to an ADMIN', async () => {
+    // accounts.circuit_id is unique on the RAW value, while matching is
+    // trimmed and casefolded — so "C9" and "c9 " are two legal rows that
+    // collide, the match is refused, and the row lands unmatched carrying
+    // FMS's own name for a customer who may be on another team.
+    const head = await seedUser({ email: 'h2@x.com', role: 'SAM_HEAD' });
+    const admin = await seedUser({ email: 'ad@x.com', role: 'ADMIN' });
+    await seedAccount({ clientName: 'Team A Co', circuitId: 'C9' });
+    await seedAccount({ clientName: 'Team B Co', circuitId: 'c9 ' });
+
+    await seedDegradation({
+      accountId: null, circuitId: 'C9', customerName: 'CONFIDENTIAL OTHER TEAM LTD',
+      matchNote: 'ambiguous',
+    });
+    await seedDegradation({
+      accountId: null, circuitId: 'C-NOBODY', customerName: 'GENUINELY UNKNOWN LTD',
+      matchNote: 'none',
+    });
+
+    const asHead = await get(head);
+    // The genuinely-unknown one is triage work and stays visible.
+    expect(asHead.body.degradations).toHaveLength(1);
+    expect(JSON.stringify(asHead.body)).toContain('GENUINELY UNKNOWN LTD');
+    expect(JSON.stringify(asHead.body)).not.toContain('CONFIDENTIAL OTHER TEAM LTD');
+
+    const asAdmin = await get(admin);
+    expect(asAdmin.body.degradations).toHaveLength(2);
+  });
+
+  it('still shows a SAM_HEAD unmatched rows recorded before match_note existed', async () => {
+    // Backfill-safety: matchNote is null on rows written before the column
+    // existed, and `not: 'ambiguous'` alone would silently drop them.
+    const head = await seedUser({ email: 'h3@x.com', role: 'SAM_HEAD' });
+    await seedDegradation({ accountId: null, circuitId: 'C-OLD', matchNote: null });
+    const res = await get(head);
+    expect(res.body.degradations).toHaveLength(1);
+  });
+
   it('shows an ADMIN everything', async () => {
     const admin = await seedUser({ email: 'a@x.com', role: 'ADMIN' });
     const sam = await seedUser({ email: 's2@x.com', role: 'SAM' });

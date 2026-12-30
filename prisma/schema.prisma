@@ -549,6 +549,12 @@ model IllDegradation {
   accountId String?  @map("account_id") @db.Uuid
   account   Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
 
+  /// Why `accountId` is null: 'none' (no customer holds this circuit) or
+  /// 'ambiguous' (several did, so we refused to guess). Null once matched.
+  /// Ambiguity is a data defect and the colliding customers can belong to
+  /// different teams, so it is not shown to a SAM_HEAD.
+  matchNote String? @map("match_note")
+
   /// `sent_at` of the newest event applied. Guards against a retried
   /// `started` landing after the `ended` and reopening a closed record —
   /// FMS retries for up to 24 hours, so that ordering is reachable.

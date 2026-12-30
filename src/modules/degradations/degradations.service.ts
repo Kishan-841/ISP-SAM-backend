@@ -114,12 +114,30 @@ function toRow(d: Raw, now: number): DegradationRow {
  *
  * FMS sends every ILL degradation it tracks, including circuits SAM does
  * not hold. Those belong in front of whoever can fix the mapping — the
- * same people who work the unassigned-customer triage queue — and not in
- * front of a SAM, for whom it is someone else's circuit at best.
+ * people who work the triage queue and run the imports — and not in front
+ * of a SAM, for whom it is someone else\'s circuit at best.
+ *
+ * A SAM_HEAD sees only the genuinely unknown ones. An AMBIGUOUS match
+ * means several SAM customers hold that circuit, and those customers can
+ * sit in different teams — so FMS\'s own label for the customer would be
+ * a glimpse across a team boundary a SAM_HEAD is not meant to cross.
+ * Those go to the org-wide roles, who can see every customer anyway and
+ * are the ones able to fix the duplicate.
  */
-function seesUnmatched(role: string): boolean {
-  return role === 'ADMIN' || role === 'ACCOUNTS' || role === 'SUPER_ADMIN_2' ||
-         role === 'SAM_HEAD';
+const ORG_WIDE_ROLES = ['ADMIN', 'ACCOUNTS', 'SUPER_ADMIN_2'];
+
+function unmatchedScope(role: string): Prisma.IllDegradationWhereInput | null {
+  if (ORG_WIDE_ROLES.includes(role)) return { accountId: null };
+  if (role === 'SAM_HEAD') {
+    // Anything but an ambiguous match. `not: 'ambiguous'` alone would drop
+    // rows where matchNote is NULL, which SQL does not count as "not
+    // equal", so the null case is spelled out.
+    return {
+      accountId: null,
+      OR: [{ matchNote: null }, { matchNote: { not: 'ambiguous' } }],
+    };
+  }
+  return null;
 }
 
 export async function listDegradations(opts: {
@@ -136,8 +154,9 @@ export async function listDegradations(opts: {
   // The scope a SAM is allowed to see at all, before any filter chip. An
   // unmatched degradation has no account to join through, so it is admitted
   // by role rather than by scope.
-  const visible: Prisma.IllDegradationWhereInput = seesUnmatched(opts.requester.role)
-    ? { OR: [{ account: { is: accountScope } }, { accountId: null }] }
+  const unmatchedWhere = unmatchedScope(opts.requester.role);
+  const visible: Prisma.IllDegradationWhereInput = unmatchedWhere
+    ? { OR: [{ account: { is: accountScope } }, unmatchedWhere] }
     : { account: { is: accountScope } };
 
   const base: Prisma.IllDegradationWhereInput = opts.accountId

@@ -214,10 +214,10 @@ describe('GET /degradations', () => {
     expect(forB.body.degradations[0].customer.id).toBe(accB.id);
   });
 
-  it('keeps a good attachment when a colliding circuit appears later', async () => {
-    // Detaching here would protect nobody — the attached account really
-    // does hold that circuit — while taking the degradation away from the
-    // SAM whose customer it is.
+  it('keeps a good attachment when the duplicate is the same SAM\'s', async () => {
+    // The common duplicate: one customer entered twice under one owner.
+    // The degradation is theirs either way, so detaching would take it
+    // from the SAM whose customer it is and protect nobody.
     const sam = await seedUser({ email: 'keep@x.com', role: 'SAM' });
     const acc = await seedAccount({ clientName: 'Rightful', samOwnerId: sam.id,
       circuitId: 'C-DUP' });
@@ -226,15 +226,43 @@ describe('GET /degradations', () => {
 
     expect((await get(sam)).body.degradations).toHaveLength(1);
 
-    // A second customer is given the same circuit, differing only in case.
-    await seedAccount({ clientName: 'Latecomer', circuitId: 'c-dup ' });
+    // Same owner, same circuit differing only in case — a duplicate row.
+    await seedAccount({ clientName: 'Duplicate Of Rightful', samOwnerId: sam.id,
+      circuitId: 'c-dup ' });
 
     const after = await get(sam);
     expect(after.body.degradations).toHaveLength(1);
-    // The conflict is recorded so an admin can fix the duplicate.
+    // The conflict is still recorded so an admin can fix the duplicate.
     expect(
       (await prisma.illDegradation.findUniqueOrThrow({ where: { id: d.id } })).matchNote,
     ).toBe('ambiguous');
+  });
+
+  it('detaches when the colliding holders belong to different SAMs', async () => {
+    // Which customer the degradation describes is exactly what is unknown
+    // here, so keeping it on one would show the other SAM's customer to
+    // the wrong person.
+    const samA = await seedUser({ email: 'amb-a@x.com', role: 'SAM' });
+    const samB = await seedUser({ email: 'amb-b@x.com', role: 'SAM' });
+    const accA = await seedAccount({ clientName: 'A Co', samOwnerId: samA.id,
+      circuitId: 'C-SPLIT' });
+    const d = await seedDegradation({ accountId: accA.id, circuitId: 'C-SPLIT',
+      matchNote: null });
+
+    expect((await get(samA)).body.degradations).toHaveLength(1);
+
+    await seedAccount({ clientName: 'B Co', samOwnerId: samB.id, circuitId: 'c-split ' });
+
+    expect((await get(samA)).body.degradations).toHaveLength(0);
+    expect((await get(samB)).body.degradations).toHaveLength(0);
+
+    const row = await prisma.illDegradation.findUniqueOrThrow({ where: { id: d.id } });
+    expect(row.accountId).toBeNull();
+    expect(row.matchNote).toBe('ambiguous');
+
+    // Still visible to the people who can fix the duplicate.
+    const admin = await seedUser({ email: 'amb-ad@x.com', role: 'ADMIN' });
+    expect((await get(admin)).body.degradations).toHaveLength(1);
   });
 
   it('shows an ADMIN everything', async () => {

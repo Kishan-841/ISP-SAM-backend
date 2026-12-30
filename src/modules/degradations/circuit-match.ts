@@ -31,10 +31,15 @@ export type MatchNote = 'none' | 'ambiguous' | 'no_circuit';
 
 export type CircuitMatch = { accountId: string | null; note: MatchNote | null };
 
-export type CircuitHolder = { id: string; circuitId: string | null };
+export type CircuitHolder = {
+  id: string;
+  circuitId: string | null;
+  /** Needed to tell a harmless duplicate from a cross-team one. */
+  samOwnerId?: string | null;
+};
 
 /** Normalised circuit key → the accounts holding it. */
-export type CircuitIndex = Map<string, string[]>;
+export type CircuitIndex = Map<string, CircuitHolder[]>;
 
 export function buildCircuitIndex(accounts: CircuitHolder[]): CircuitIndex {
   const index: CircuitIndex = new Map();
@@ -42,8 +47,8 @@ export function buildCircuitIndex(accounts: CircuitHolder[]): CircuitIndex {
     const key = circuitKey(a.circuitId);
     if (!key) continue;
     const bucket = index.get(key);
-    if (bucket) bucket.push(a.id);
-    else index.set(key, [a.id]);
+    if (bucket) bucket.push(a);
+    else index.set(key, [a]);
   }
   return index;
 }
@@ -56,7 +61,7 @@ export function matchInIndex(
   const key = circuitKey(circuitId);
   if (!key) return { accountId: null, note: 'no_circuit' };
   const hits = index.get(key) ?? [];
-  if (hits.length === 1) return { accountId: hits[0]!, note: null };
+  if (hits.length === 1) return { accountId: hits[0]!.id, note: null };
   return { accountId: null, note: hits.length === 0 ? 'none' : 'ambiguous' };
 }
 
@@ -71,7 +76,7 @@ export function matchAgainst(
 export function loadCircuitHolders(): Promise<CircuitHolder[]> {
   return prisma.account.findMany({
     where: { circuitId: { not: null } },
-    select: { id: true, circuitId: true },
+    select: { id: true, circuitId: true, samOwnerId: true },
   });
 }
 
@@ -115,17 +120,27 @@ export async function reconcileMatches(): Promise<number> {
   for (const r of rows) {
     let m = matchInIndex(r.circuitId, index);
 
-    // A collision appearing later must not strip a good attachment. If
-    // this row is already on an account that STILL holds the circuit,
-    // keep it there: that account legitimately holds the value, so there
-    // is nothing to protect by detaching, and detaching would take the
-    // degradation away from the SAM whose customer it is. The note still
-    // records the conflict so an admin can find and fix the duplicate.
+    // A collision appearing later should not strip a good attachment —
+    // but only when keeping it cannot show one SAM another SAM's
+    // customer.
+    //
+    // The common duplicate is one customer entered twice under the same
+    // owner. There the degradation belongs to that owner either way, so
+    // detaching would take it from the SAM whose customer it is and
+    // protect nobody.
+    //
+    // When the holders span owners, which of them the degradation
+    // describes is exactly what is unknown, so keeping it on one is a
+    // guess that shows the other's customer to the wrong SAM. That
+    // detaches and goes to the org-wide roles, who can see every customer
+    // anyway and are the ones able to fix the duplicate.
     if (m.note === 'ambiguous' && r.accountId) {
       const holders = index.get(circuitKey(r.circuitId)) ?? [];
-      if (holders.includes(r.accountId)) {
-        m = { accountId: r.accountId, note: 'ambiguous' };
-      }
+      const attached = holders.find((h) => h.id === r.accountId);
+      const oneOwner =
+        holders.length > 0 &&
+        holders.every((h) => (h.samOwnerId ?? null) === (holders[0]!.samOwnerId ?? null));
+      if (attached && oneOwner) m = { accountId: r.accountId, note: 'ambiguous' };
     }
 
     if (m.accountId === r.accountId && m.note === r.matchNote) continue;

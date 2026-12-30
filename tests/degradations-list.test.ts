@@ -104,13 +104,79 @@ describe('GET /degradations', () => {
     expect(asAdmin.body.degradations).toHaveLength(2);
   });
 
-  it('still shows a SAM_HEAD unmatched rows recorded before match_note existed', async () => {
-    // Backfill-safety: matchNote is null on rows written before the column
-    // existed, and `not: 'ambiguous'` alone would silently drop them.
-    const head = await seedUser({ email: 'h3@x.com', role: 'SAM_HEAD' });
-    await seedDegradation({ accountId: null, circuitId: 'C-OLD', matchNote: null });
+  it('classifies an unclassified row instead of leaving it to chance', async () => {
+    // A null note means nothing has decided about this row. The reconciler
+    // settles it on the facts; the allowlist is what keeps it hidden in
+    // the meantime, so the two together never fail open.
+    const admin = await seedUser({ email: 'ad2@x.com', role: 'ADMIN' });
+    const d = await seedDegradation({
+      accountId: null, circuitId: 'C-OLD', customerName: 'UNCLASSIFIED LTD', matchNote: null,
+    });
+
+    await get(admin);
+
+    const after = await prisma.illDegradation.findUniqueOrThrow({ where: { id: d.id } });
+    // Nobody holds C-OLD, so it is genuinely 'none' — triage work, and a
+    // SAM_HEAD may see it once that has actually been established.
+    expect(after.matchNote).toBe('none');
+  });
+
+  it('reclassifies a colliding circuit as ambiguous and then hides it from a SAM_HEAD', async () => {
+    // End to end, with nothing pre-set: two accounts whose circuit ids
+    // differ only by case and whitespace — legal under the unique index on
+    // the raw value — must be detected by the reconciler itself.
+    const head = await seedUser({ email: 'h5@x.com', role: 'SAM_HEAD' });
+    const admin = await seedUser({ email: 'ad3@x.com', role: 'ADMIN' });
+    await seedAccount({ clientName: 'Team A Co', circuitId: 'C9' });
+    await seedAccount({ clientName: 'Team B Co', circuitId: 'c9 ' });
+    const d = await seedDegradation({
+      accountId: null, circuitId: 'C9', customerName: 'CONFIDENTIAL OTHER TEAM LTD',
+      matchNote: null,
+    });
+
+    const asAdmin = await get(admin);
+    expect(asAdmin.body.degradations).toHaveLength(1);
+    expect(
+      (await prisma.illDegradation.findUniqueOrThrow({ where: { id: d.id } })).matchNote,
+    ).toBe('ambiguous');
+
+    const asHead = await get(head);
+    expect(JSON.stringify(asHead.body)).not.toContain('CONFIDENTIAL OTHER TEAM LTD');
+  });
+
+  it('hides a degradation with NO circuit id from a SAM_HEAD', async () => {
+    // FMS sent no circuit, so ownership is undetermined rather than
+    // absent — it could be anyone's customer, including another team's.
+    const head = await seedUser({ email: 'h4@x.com', role: 'SAM_HEAD' });
+    await seedDegradation({
+      accountId: null, circuitId: null, customerName: 'NO CIRCUIT LTD',
+      matchNote: 'no_circuit',
+    });
     const res = await get(head);
-    expect(res.body.degradations).toHaveLength(1);
+    expect(JSON.stringify(res.body)).not.toContain('NO CIRCUIT LTD');
+  });
+
+  it('attaches an unmatched degradation once the customer gets that circuit', async () => {
+    // The circuit is corrected on the Account later — by import, bulk edit,
+    // manual edit or the CRM upsert. Without reconciling, the SAM who owns
+    // the customer would never see the degradation at all.
+    const sam = await seedUser({ email: 'late@x.com', role: 'SAM' });
+    await seedDegradation({
+      accountId: null, circuitId: 'C-LATER', customerName: 'ARRIVES LATE LTD',
+      matchNote: 'none',
+    });
+
+    const before = await get(sam);
+    expect(before.body.degradations).toHaveLength(0);
+
+    // Someone fixes the mapping — note the untrimmed value, which is what
+    // the shared normaliser exists to cope with.
+    const acc = await seedAccount({ clientName: 'Arrives Late', samOwnerId: sam.id,
+      circuitId: ' C-Later ' });
+
+    const after = await get(sam);
+    expect(after.body.degradations).toHaveLength(1);
+    expect(after.body.degradations[0].customer.id).toBe(acc.id);
   });
 
   it('shows an ADMIN everything', async () => {

@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../prisma.js';
+import { matchCircuit } from '../degradations/circuit-match.js';
 
 /**
  * Apply one FMS degradation event.
@@ -34,38 +35,6 @@ function parseStamp(v: unknown): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-/** Trim + casefold, the single normaliser for circuit comparison. */
-const circuitKey = (v: string | null | undefined): string => (v ?? '').trim().toLowerCase();
-
-/**
- * The SAM customer holding this circuit.
- *
- * Case-insensitive on both sides via one function, because comparing in
- * SQL and again in JS is how an owner gets missed.
- *
- * Reports WHY it failed, not just that it did. Those two reasons are not
- * equivalent: 'none' means no SAM customer holds the circuit, while
- * 'ambiguous' means several did and we refused to coin-flip. Ambiguity is
- * reachable even though accounts.circuit_id is unique, because the index
- * is on the raw value while this compares trimmed and casefolded — so
- * "1100183" and "1100183 " are two legal rows that collide here. The
- * colliding customers can belong to different teams, which is why the
- * distinction is kept rather than flattened to "unmatched".
- */
-async function matchAccount(
-  circuitId: string | null,
-): Promise<{ accountId: string | null; note: string | null }> {
-  const key = circuitKey(circuitId);
-  if (!key) return { accountId: null, note: 'none' };
-  const rows = await prisma.account.findMany({
-    where: { circuitId: { not: null } },
-    select: { id: true, circuitId: true },
-  });
-  const hits = rows.filter((r) => circuitKey(r.circuitId) === key);
-  if (hits.length === 1) return { accountId: hits[0]!.id, note: null };
-  return { accountId: null, note: hits.length === 0 ? 'none' : 'ambiguous' };
-}
-
 export async function applyFmsEvent(
   event: FmsEvent,
   meta: { signature?: string; timestamp?: string; remoteAddr?: string },
@@ -96,7 +65,7 @@ export async function applyFmsEvent(
   });
   if (seen) return { outcome: 'DUPLICATE' };
 
-  const { accountId, note: matchNote } = await matchAccount(circuitId);
+  const { accountId, note: matchNote } = await matchCircuit(circuitId);
 
   const data = {
     state: str(d.state) ?? (type.endsWith('.ended') ? 'ended' : 'open'),

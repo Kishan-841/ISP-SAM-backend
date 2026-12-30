@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../../prisma.js';
 import { buildAccountScope, type DashboardRequester } from '../dashboard/dashboard.service.js';
+import { reconcileUnmatched } from './circuit-match.js';
 
 /**
  * Reading ILL degradations out of SAM's mirror of FMS.
@@ -129,13 +130,12 @@ const ORG_WIDE_ROLES = ['ADMIN', 'ACCOUNTS', 'SUPER_ADMIN_2'];
 function unmatchedScope(role: string): Prisma.IllDegradationWhereInput | null {
   if (ORG_WIDE_ROLES.includes(role)) return { accountId: null };
   if (role === 'SAM_HEAD') {
-    // Anything but an ambiguous match. `not: 'ambiguous'` alone would drop
-    // rows where matchNote is NULL, which SQL does not count as "not
-    // equal", so the null case is spelled out.
-    return {
-      accountId: null,
-      OR: [{ matchNote: null }, { matchNote: { not: 'ambiguous' } }],
-    };
+    // A positive allowlist, not "anything but ambiguous". Only 'none' is
+    // known to describe a circuit no SAM customer holds; 'ambiguous' and
+    // 'no_circuit' can both describe a customer on another team, and a
+    // NULL note means nothing has classified the row at all. Listing what
+    // is permitted fails closed when a new note is added later.
+    return { accountId: null, matchNote: 'none' };
   }
   return null;
 }
@@ -149,6 +149,15 @@ export async function listDegradations(opts: {
   rows: DegradationRow[];
   counts: { active: number; down: number; unmatched: number; total: number };
 }> {
+  // Re-check the unmatched ones first. A degradation can arrive before SAM
+  // knows the circuit, and the fix for that lands on the Account, not here.
+  // Fails soft: a reconcile problem must not take the list down.
+  try {
+    await reconcileUnmatched();
+  } catch (err) {
+    console.error('[degradations] could not reconcile unmatched rows:', err);
+  }
+
   const accountScope = await buildAccountScope(opts.requester);
 
   // The scope a SAM is allowed to see at all, before any filter chip. An

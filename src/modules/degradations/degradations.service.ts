@@ -170,33 +170,7 @@ export async function listDegradations(opts: {
   // it. A degradation can arrive before SAM knows the circuit, and an
   // account's circuit id can change afterwards; either way the fix lands
   // on the Account, not here.
-  let reconciled = true;
-  try {
-    await reconcileMatches();
-  } catch (err) {
-    // Must not take the list down — but the unmatched rows are now of
-    // unknown provenance, so the request continues with less, not more.
-    console.error('[degradations] could not reconcile matches:', err);
-    reconciled = false;
-  }
-
-  const accountScope = await buildAccountScope(opts.requester);
-
-  // The scope a SAM is allowed to see at all, before any filter chip. An
-  // unmatched degradation has no account to join through, so it is admitted
-  // by role rather than by scope.
-  // When reconciliation failed, the unmatched rows may be stale — a row
-  // marked 'none' could belong to a customer SAM has since learned about,
-  // on another team. The org-wide roles see every customer anyway, so only
-  // the SAM_HEAD view is narrowed, and it is narrowed rather than widened.
-  const unmatchedWhere = reconciled
-    ? unmatchedScope(opts.requester.role)
-    : ORG_WIDE_ROLES.includes(opts.requester.role)
-      ? unmatchedScope(opts.requester.role)
-      : null;
-  const visible: Prisma.IllDegradationWhereInput = unmatchedWhere
-    ? { OR: [{ account: { is: accountScope } }, unmatchedWhere] }
-    : { account: { is: accountScope } };
+  const visible = await visibleScope(opts.requester, await tryReconcile('list'));
 
   const base: Prisma.IllDegradationWhereInput = opts.accountId
     ? { AND: [visible, { accountId: opts.accountId }] }
@@ -237,6 +211,48 @@ export async function listDegradations(opts: {
 }
 
 /**
+ * What this caller may see at all, before any filter.
+ *
+ * Shared by the list and the detail route on purpose. These were written
+ * minutes apart and had already drifted: the list failed closed when
+ * reconciliation failed and the detail route did not, which is exactly
+ * the kind of gap that appears when one rule lives in two places.
+ *
+ * `reconciled: false` means ownership could not be re-derived, so the
+ * unmatched rows may be stale — a row marked 'none' could belong to a
+ * customer SAM has since learned about, on another team. The request
+ * continues with less rather than more: only the org-wide roles, who can
+ * see every customer anyway, keep the unmatched portion.
+ */
+async function visibleScope(
+  requester: DashboardRequester,
+  reconciled: boolean,
+): Promise<Prisma.IllDegradationWhereInput> {
+  const accountScope = await buildAccountScope(requester);
+  const unmatchedWhere =
+    reconciled || ORG_WIDE_ROLES.includes(requester.role)
+      ? unmatchedScope(requester.role)
+      : null;
+  return unmatchedWhere
+    ? { OR: [{ account: { is: accountScope } }, unmatchedWhere] }
+    : { account: { is: accountScope } };
+}
+
+/**
+ * Attempt reconciliation, reporting whether it worked rather than
+ * throwing — callers need to narrow what they show when it did not.
+ */
+async function tryReconcile(where: string): Promise<boolean> {
+  try {
+    await reconcileMatches();
+    return true;
+  } catch (err) {
+    console.error(`[degradations] could not reconcile before ${where}:`, err);
+    return false;
+  }
+}
+
+/**
  * One degradation, by FMS's own id.
  *
  * Authorised through exactly the same scope as the list — including the
@@ -248,19 +264,7 @@ export async function getDegradation(opts: {
   requester: DashboardRequester;
   fmsId: number;
 }): Promise<DegradationRow | null> {
-  try {
-    await reconcileMatches();
-  } catch (err) {
-    console.error('[degradations] could not reconcile before detail:', err);
-    // Fall through: the scope below is built from whatever is stored, and
-    // an unmatched row is only reachable by a role allowed to see it.
-  }
-
-  const accountScope = await buildAccountScope(opts.requester);
-  const unmatchedWhere = unmatchedScope(opts.requester.role);
-  const visible: Prisma.IllDegradationWhereInput = unmatchedWhere
-    ? { OR: [{ account: { is: accountScope } }, unmatchedWhere] }
-    : { account: { is: accountScope } };
+  const visible = await visibleScope(opts.requester, await tryReconcile('detail'));
 
   const row = await prisma.illDegradation.findFirst({
     where: { AND: [visible, { fmsId: opts.fmsId }] },

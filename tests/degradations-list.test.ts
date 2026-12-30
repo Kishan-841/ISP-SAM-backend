@@ -429,6 +429,31 @@ describe('GET /degradations', () => {
     expect(theirs.body).toEqual(missing.body);
   });
 
+  it('applies the same unmatched rule to the detail route as to the list', async () => {
+    // These were written minutes apart and had already drifted once. A
+    // link must not reach further than the table it came from.
+    const head = await seedUser({ email: 'par@x.com', role: 'SAM_HEAD' });
+    const admin = await seedUser({ email: 'par-ad@x.com', role: 'ADMIN' });
+    await seedAccount({ clientName: 'Team A Co', circuitId: 'C-PAR' });
+    await seedAccount({ clientName: 'Team B Co', circuitId: 'c-par ' });
+    await seedDegradation({
+      accountId: null, circuitId: 'C-PAR', fmsId: 881,
+      customerName: 'CONFIDENTIAL OTHER TEAM LTD', matchNote: null,
+    });
+
+    // Not in the SAM_HEAD's list...
+    const list = await get(head);
+    expect(JSON.stringify(list.body)).not.toContain('CONFIDENTIAL OTHER TEAM LTD');
+    // ...and not reachable by its id either.
+    const direct = await authedGet(app, '/degradations/881',
+      await tokenFor(head.id, 'SAM_HEAD'));
+    expect(direct.status).toBe(404);
+
+    const forAdmin = await authedGet(app, '/degradations/881',
+      await tokenFor(admin.id, 'ADMIN'));
+    expect(forAdmin.status).toBe(200);
+  });
+
   it('rejects a non-numeric degradation id', async () => {
     const admin = await seedUser({ email: 'd3@x.com', role: 'ADMIN' });
     const res = await authedGet(app, '/degradations/not-a-number',

@@ -113,7 +113,21 @@ export async function reconcileMatches(): Promise<number> {
   let changed = 0;
 
   for (const r of rows) {
-    const m = matchInIndex(r.circuitId, index);
+    let m = matchInIndex(r.circuitId, index);
+
+    // A collision appearing later must not strip a good attachment. If
+    // this row is already on an account that STILL holds the circuit,
+    // keep it there: that account legitimately holds the value, so there
+    // is nothing to protect by detaching, and detaching would take the
+    // degradation away from the SAM whose customer it is. The note still
+    // records the conflict so an admin can find and fix the duplicate.
+    if (m.note === 'ambiguous' && r.accountId) {
+      const holders = index.get(circuitKey(r.circuitId)) ?? [];
+      if (holders.includes(r.accountId)) {
+        m = { accountId: r.accountId, note: 'ambiguous' };
+      }
+    }
+
     if (m.accountId === r.accountId && m.note === r.matchNote) continue;
 
     // Compare-and-swap on the values this decision was made from. A
@@ -123,7 +137,15 @@ export async function reconcileMatches(): Promise<number> {
     // throwing when a row was deleted mid-loop, which would otherwise
     // abandon every row after it.
     const res = await prisma.illDegradation.updateMany({
-      where: { id: r.id, accountId: r.accountId, matchNote: r.matchNote },
+      // circuitId is in the guard because the decision was derived from
+      // it: if the row's own circuit changed under us, this conclusion is
+      // about a value that no longer applies.
+      where: {
+        id: r.id,
+        circuitId: r.circuitId,
+        accountId: r.accountId,
+        matchNote: r.matchNote,
+      },
       data: { accountId: m.accountId, matchNote: m.note },
     });
     changed += res.count;

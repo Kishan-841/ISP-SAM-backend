@@ -214,6 +214,29 @@ describe('GET /degradations', () => {
     expect(forB.body.degradations[0].customer.id).toBe(accB.id);
   });
 
+  it('keeps a good attachment when a colliding circuit appears later', async () => {
+    // Detaching here would protect nobody — the attached account really
+    // does hold that circuit — while taking the degradation away from the
+    // SAM whose customer it is.
+    const sam = await seedUser({ email: 'keep@x.com', role: 'SAM' });
+    const acc = await seedAccount({ clientName: 'Rightful', samOwnerId: sam.id,
+      circuitId: 'C-DUP' });
+    const d = await seedDegradation({ accountId: acc.id, circuitId: 'C-DUP',
+      matchNote: null });
+
+    expect((await get(sam)).body.degradations).toHaveLength(1);
+
+    // A second customer is given the same circuit, differing only in case.
+    await seedAccount({ clientName: 'Latecomer', circuitId: 'c-dup ' });
+
+    const after = await get(sam);
+    expect(after.body.degradations).toHaveLength(1);
+    // The conflict is recorded so an admin can fix the duplicate.
+    expect(
+      (await prisma.illDegradation.findUniqueOrThrow({ where: { id: d.id } })).matchNote,
+    ).toBe('ambiguous');
+  });
+
   it('shows an ADMIN everything', async () => {
     const admin = await seedUser({ email: 'a@x.com', role: 'ADMIN' });
     const sam = await seedUser({ email: 's2@x.com', role: 'SAM' });
@@ -312,7 +335,7 @@ describe('GET /degradations', () => {
     expect(res.body.degradations[0].nowState).toBe('no_service');
   });
 
-  it('puts open degradations first, longest-running at the top', async () => {
+  it('puts open degradations first, most recent at the top', async () => {
     const admin = await seedUser({ email: 'a5@x.com', role: 'ADMIN' });
     const acc = await seedAccount({ circuitId: 'C1' });
     await seedDegradation({ accountId: acc.id, fmsId: 1, degradedSince: new Date(Date.now() - 3_600_000) });
@@ -323,8 +346,35 @@ describe('GET /degradations', () => {
     });
 
     const res = await get(admin, '?state=all');
-    // Live ones first, longest exposure leading; the resolved one last.
-    expect(res.body.degradations.map((d: { fmsId: number }) => d.fmsId)).toEqual([2, 1, 3]);
+    // Live ones first, NEWEST leading; the resolved one last. Oldest-first
+    // buried what had just happened under months-old rows.
+    expect(res.body.degradations.map((d: { fmsId: number }) => d.fmsId)).toEqual([1, 2, 3]);
+  });
+
+  it('filters by SAM, priority and whether a customer was matched', async () => {
+    const admin = await seedUser({ email: 'f1@x.com', role: 'ADMIN' });
+    const samA = await seedUser({ email: 'fa@x.com', name: 'Alpha', role: 'SAM' });
+    const samB = await seedUser({ email: 'fb@x.com', name: 'Beta', role: 'SAM' });
+    const accA = await seedAccount({ samOwnerId: samA.id, circuitId: 'F1' });
+    const accB = await seedAccount({ samOwnerId: samB.id, circuitId: 'F2' });
+    await seedDegradation({ accountId: accA.id, circuitId: 'F1', priority: 'P1' });
+    await seedDegradation({ accountId: accB.id, circuitId: 'F2', priority: 'P4' });
+    await seedDegradation({ accountId: null, circuitId: 'F-NONE', priority: 'P1',
+      matchNote: 'none' });
+
+    expect((await get(admin, `?samId=${samA.id}`)).body.degradations).toHaveLength(1);
+    expect((await get(admin, '?priority=P1')).body.degradations).toHaveLength(2);
+    expect((await get(admin, '?matched=unmatched')).body.degradations).toHaveLength(1);
+    expect((await get(admin, '?matched=matched')).body.degradations).toHaveLength(2);
+
+    // Counts and facets describe the whole scope, so narrowing to one SAM
+    // does not strand you with only that SAM left to choose from.
+    const narrowed = await get(admin, `?samId=${samA.id}`);
+    expect(narrowed.body.counts.total).toBe(3);
+    expect(narrowed.body.facets.sams.map((x: { name: string }) => x.name))
+      .toEqual(['Alpha', 'Beta']);
+    expect(narrowed.body.facets.priorities.map((x: { value: string }) => x.value))
+      .toEqual(['P1', 'P4']);
   });
 
   it('refuses an unauthenticated caller', async () => {

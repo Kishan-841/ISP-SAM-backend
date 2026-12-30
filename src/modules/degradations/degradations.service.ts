@@ -143,14 +143,25 @@ function unmatchedScope(role: string): Prisma.IllDegradationWhereInput | null {
   return null;
 }
 
+export type DegradationFacets = {
+  sams: { id: string; name: string; count: number }[];
+  priorities: { value: string; count: number }[];
+};
+
 export async function listDegradations(opts: {
   requester: DashboardRequester;
   state?: DegradationFilter;
   accountId?: string;
+  /** Narrow to one SAM's customers. Ignored for a SAM — they are already it. */
+  samId?: string;
+  priority?: string;
+  /** 'unmatched' = no customer; 'matched' = has one. */
+  matched?: 'matched' | 'unmatched';
   limit?: number;
 }): Promise<{
   rows: DegradationRow[];
   counts: { active: number; down: number; unmatched: number; total: number };
+  facets: DegradationFacets;
 }> {
   // Re-derive who each degradation belongs to before deciding who may see
   // it. A degradation can arrive before SAM knows the circuit, and an
@@ -191,6 +202,10 @@ export async function listDegradations(opts: {
   // Counts come from `base`, never from the filtered query: "3 active" must
   // not become "1 active" because the Ended chip is selected.
   const filter: Prisma.IllDegradationWhereInput[] = [base];
+  if (opts.samId) filter.push({ account: { is: { samOwnerId: opts.samId } } });
+  if (opts.priority) filter.push({ priority: opts.priority });
+  if (opts.matched === 'unmatched') filter.push({ accountId: null });
+  else if (opts.matched === 'matched') filter.push({ accountId: { not: null } });
   if (opts.state === 'active') filter.push({ state: 'open' });
   else if (opts.state === 'down') filter.push({ nowState: 'no_service' });
   else if (opts.state === 'restored') {
@@ -215,7 +230,47 @@ export async function listDegradations(opts: {
 
   const now = Date.now();
   const rows = raw.map((d) => toRow(d, now)).sort(bySeverity);
-  return { rows, counts: { active, down, unmatched, total } };
+  return { rows, counts: { active, down, unmatched, total }, facets: await facetsFor(base) };
+}
+
+/**
+ * What the filter dropdowns may offer.
+ *
+ * Derived from the caller's whole scope, not from the rows on screen, so
+ * choosing a SAM does not then remove every other SAM from the list and
+ * strand you there.
+ */
+async function facetsFor(
+  base: Prisma.IllDegradationWhereInput,
+): Promise<DegradationFacets> {
+  const [withOwner, byPriority] = await Promise.all([
+    prisma.illDegradation.findMany({
+      where: { AND: [base, { accountId: { not: null } }] },
+      select: { account: { select: { samOwner: { select: { id: true, name: true } } } } },
+    }),
+    prisma.illDegradation.groupBy({
+      by: ['priority'],
+      where: base,
+      _count: { _all: true },
+    }),
+  ]);
+
+  const sams = new Map<string, { id: string; name: string; count: number }>();
+  for (const r of withOwner) {
+    const o = r.account?.samOwner;
+    if (!o) continue;
+    const seen = sams.get(o.id);
+    if (seen) seen.count += 1;
+    else sams.set(o.id, { id: o.id, name: o.name, count: 1 });
+  }
+
+  return {
+    sams: [...sams.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    priorities: byPriority
+      .filter((p): p is typeof p & { priority: string } => Boolean(p.priority))
+      .map((p) => ({ value: p.priority, count: p._count._all }))
+      .sort((a, b) => a.value.localeCompare(b.value)),
+  };
 }
 
 /**
@@ -239,9 +294,9 @@ function severityRank(r: DegradationRow): number {
 function bySeverity(a: DegradationRow, b: DegradationRow): number {
   const rank = severityRank(a) - severityRank(b);
   if (rank !== 0) return rank;
-  // Within the live buckets the longest exposure leads; among resolved
-  // ones the most recent is the one still worth reading about.
-  return severityRank(a) === 2
-    ? Date.parse(b.endedAt ?? b.degradedSince) - Date.parse(a.endedAt ?? a.degradedSince)
-    : b.degradedHours - a.degradedHours;
+  // Newest first within a bucket. Longest-exposure-first buried what had
+  // just happened under months-old rows — with real data the top of the
+  // list was two degradations 159 days old, which is history, not news.
+  // The long ones are still findable: the column sorts.
+  return Date.parse(b.degradedSince) - Date.parse(a.degradedSince);
 }

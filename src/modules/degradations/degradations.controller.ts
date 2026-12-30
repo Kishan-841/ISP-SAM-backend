@@ -11,16 +11,19 @@ export const degradationsController = {
     // An unrecognised filter falls back to 'all' rather than 400ing — a
     // stale bookmark should show the list, not an error.
     const state = FILTERS.has(raw as DegradationFilter) ? (raw as DegradationFilter) : 'all';
-    const accountId =
-      typeof req.query.accountId === 'string' && req.query.accountId.trim()
-        ? req.query.accountId.trim()
-        : undefined;
+    const str = (v: unknown): string | undefined =>
+      typeof v === 'string' && v.trim() ? v.trim() : undefined;
+    const matchedRaw = str(req.query.matched);
 
-    const { rows, counts } = await listDegradations({
+    const { rows, counts, facets } = await listDegradations({
       requester: req.user,
       state,
-      accountId,
+      accountId: str(req.query.accountId),
+      samId: str(req.query.samId),
+      priority: str(req.query.priority),
+      matched:
+        matchedRaw === 'matched' || matchedRaw === 'unmatched' ? matchedRaw : undefined,
     });
-    res.json({ degradations: rows, counts });
+    res.json({ degradations: rows, counts, facets });
   },
 };

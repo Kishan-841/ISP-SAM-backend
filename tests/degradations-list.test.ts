@@ -405,6 +405,37 @@ describe('GET /degradations', () => {
       .toEqual(['P1', 'P4']);
   });
 
+  it('serves one degradation, and hides another SAM\'s behind a 404', async () => {
+    const mine = await seedUser({ email: 'd1@x.com', role: 'SAM' });
+    const other = await seedUser({ email: 'd2@x.com', role: 'SAM' });
+    const a = await seedAccount({ clientName: 'Mine', samOwnerId: mine.id, circuitId: 'D1' });
+    const b = await seedAccount({ clientName: 'Theirs', samOwnerId: other.id, circuitId: 'D2' });
+    await seedDegradation({ accountId: a.id, circuitId: 'D1', fmsId: 771 });
+    await seedDegradation({ accountId: b.id, circuitId: 'D2', fmsId: 772 });
+
+    const ok = await authedGet(app, '/degradations/771',
+      await tokenFor(mine.id, 'SAM'));
+    expect(ok.status).toBe(200);
+    expect(ok.body.degradation.customer.clientName).toBe('Mine');
+
+    // Someone else's customer, and one that does not exist, answer the
+    // same way — so ids cannot be probed by comparing responses.
+    const theirs = await authedGet(app, '/degradations/772',
+      await tokenFor(mine.id, 'SAM'));
+    const missing = await authedGet(app, '/degradations/99999',
+      await tokenFor(mine.id, 'SAM'));
+    expect(theirs.status).toBe(404);
+    expect(missing.status).toBe(404);
+    expect(theirs.body).toEqual(missing.body);
+  });
+
+  it('rejects a non-numeric degradation id', async () => {
+    const admin = await seedUser({ email: 'd3@x.com', role: 'ADMIN' });
+    const res = await authedGet(app, '/degradations/not-a-number',
+      await tokenFor(admin.id, 'ADMIN'));
+    expect(res.status).toBe(400);
+  });
+
   it('refuses an unauthenticated caller', async () => {
     expect((await request(app).get('/degradations')).status).toBe(401);
   });

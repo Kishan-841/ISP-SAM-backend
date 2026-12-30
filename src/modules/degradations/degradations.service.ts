@@ -23,6 +23,8 @@ export type DegradationRow = {
   state: string;
   nowState: string;
   degradedSince: string;
+  /** When FMS noticed, which is later than when it started. */
+  detectedAt: string | null;
   endedAt: string | null;
   /** Hours degraded: to now while open, to ended_at once over. */
   degradedHours: number;
@@ -58,7 +60,7 @@ export type DegradationFilter = 'active' | 'down' | 'restored' | 'all';
 
 const SELECT = {
   id: true, fmsId: true, state: true, nowState: true, degradedSince: true,
-  endedAt: true, circuitId: true, customerName: true, priority: true,
+  detectedAt: true, endedAt: true, circuitId: true, customerName: true, priority: true,
   designedPaths: true, livePaths: true, summary: true, site: true,
   switchName: true, port: true, faults: true, incident: true,
   account: {
@@ -80,6 +82,7 @@ function toRow(d: Raw, now: number): DegradationRow {
     state: d.state,
     nowState: d.nowState,
     degradedSince: d.degradedSince.toISOString(),
+    detectedAt: d.detectedAt?.toISOString() ?? null,
     endedAt: d.endedAt?.toISOString() ?? null,
     degradedHours: Math.max(0, Math.round((until - d.degradedSince.getTime()) / 3_600_000)),
     circuitId: d.circuitId,
@@ -231,6 +234,39 @@ export async function listDegradations(opts: {
   const now = Date.now();
   const rows = raw.map((d) => toRow(d, now)).sort(bySeverity);
   return { rows, counts: { active, down, unmatched, total }, facets: await facetsFor(base) };
+}
+
+/**
+ * One degradation, by FMS's own id.
+ *
+ * Authorised through exactly the same scope as the list — including the
+ * rule about unmatched rows — so a link cannot reach further than the
+ * table it came from. Returns null for both "no such degradation" and
+ * "not yours", so the two are indistinguishable to a caller probing ids.
+ */
+export async function getDegradation(opts: {
+  requester: DashboardRequester;
+  fmsId: number;
+}): Promise<DegradationRow | null> {
+  try {
+    await reconcileMatches();
+  } catch (err) {
+    console.error('[degradations] could not reconcile before detail:', err);
+    // Fall through: the scope below is built from whatever is stored, and
+    // an unmatched row is only reachable by a role allowed to see it.
+  }
+
+  const accountScope = await buildAccountScope(opts.requester);
+  const unmatchedWhere = unmatchedScope(opts.requester.role);
+  const visible: Prisma.IllDegradationWhereInput = unmatchedWhere
+    ? { OR: [{ account: { is: accountScope } }, unmatchedWhere] }
+    : { account: { is: accountScope } };
+
+  const row = await prisma.illDegradation.findFirst({
+    where: { AND: [visible, { fmsId: opts.fmsId }] },
+    select: SELECT,
+  });
+  return row ? toRow(row, Date.now()) : null;
 }
 
 /**

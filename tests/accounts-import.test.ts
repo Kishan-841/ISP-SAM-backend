@@ -179,7 +179,10 @@ describe('POST /accounts/import', () => {
     // database and the assertion expires. The shape is what the generator
     // actually promises.
     expect(acc.customerCode).toMatch(/^GAZ-\d+$/);
-    expect(acc.circuitId).toMatch(/^CKT-\d{4}$/);
+    // Width is not fixed: these come from a Postgres sequence that
+    // deleteMany does not reset, so it grows past four digits with use —
+    // same reason the customer code above is not pinned to a width.
+    expect(acc.circuitId).toMatch(/^CKT-\d+$/);
   });
 
   it('stores bandwidthMbps when present', async () => {

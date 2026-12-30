@@ -1,0 +1,203 @@
+import type { Prisma } from '@prisma/client';
+import { prisma } from '../../prisma.js';
+import { buildAccountScope, type DashboardRequester } from '../dashboard/dashboard.service.js';
+
+/**
+ * Reading ILL degradations out of SAM's mirror of FMS.
+ *
+ * A degradation is a customer running WITHOUT their designed redundancy —
+ * a dual-path circuit down to one path. They are still up. The reason a SAM
+ * needs to see it is that the customer usually does not know, and the next
+ * fault takes them down with no fallback left.
+ *
+ * Scoping is the same rule as tickets and for the same reason: a SAM sees
+ * their own customers, a SAM_HEAD their team's, ADMIN all of it. It is
+ * applied by joining through Account, never by filtering on circuit id, so
+ * an unmatched degradation cannot leak a customer a SAM may not see.
+ */
+
+export type DegradationRow = {
+  id: string;
+  fmsId: number;
+  state: string;
+  nowState: string;
+  degradedSince: string;
+  endedAt: string | null;
+  /** Hours degraded: to now while open, to ended_at once over. */
+  degradedHours: number;
+  circuitId: string | null;
+  /** FMS's own label for the customer. Shown when we matched nobody. */
+  fmsCustomerName: string | null;
+  priority: string | null;
+  designedPaths: string | null;
+  livePaths: string | null;
+  summary: string | null;
+  site: string | null;
+  switchName: string | null;
+  port: string | null;
+  faults: unknown;
+  incident: unknown;
+  customer: {
+    id: string;
+    clientName: string;
+    companyName: string | null;
+    circuitId: string | null;
+    currentArc: number | null;
+  } | null;
+  samOwner: { id: string; name: string } | null;
+};
+
+/**
+ * `down` is not a state FMS sends — it is `ended` + `now: no_service`,
+ * meaning the degradation ended because the surviving path failed too.
+ * It gets its own filter because it is the most serious thing in the feed
+ * and would otherwise sit inside "ended", which reads as resolved.
+ */
+export type DegradationFilter = 'active' | 'down' | 'restored' | 'all';
+
+const SELECT = {
+  id: true, fmsId: true, state: true, nowState: true, degradedSince: true,
+  endedAt: true, circuitId: true, customerName: true, priority: true,
+  designedPaths: true, livePaths: true, summary: true, site: true,
+  switchName: true, port: true, faults: true, incident: true,
+  account: {
+    select: {
+      id: true, clientName: true, companyName: true, circuitId: true,
+      currentArc: true,
+      samOwner: { select: { id: true, name: true } },
+    },
+  },
+} as const;
+
+type Raw = Prisma.IllDegradationGetPayload<{ select: typeof SELECT }>;
+
+function toRow(d: Raw, now: number): DegradationRow {
+  const until = d.endedAt ? d.endedAt.getTime() : now;
+  return {
+    id: d.id,
+    fmsId: d.fmsId,
+    state: d.state,
+    nowState: d.nowState,
+    degradedSince: d.degradedSince.toISOString(),
+    endedAt: d.endedAt?.toISOString() ?? null,
+    degradedHours: Math.max(0, Math.round((until - d.degradedSince.getTime()) / 3_600_000)),
+    circuitId: d.circuitId,
+    fmsCustomerName: d.customerName,
+    priority: d.priority,
+    designedPaths: d.designedPaths,
+    livePaths: d.livePaths,
+    summary: d.summary,
+    site: d.site,
+    switchName: d.switchName,
+    port: d.port,
+    faults: d.faults ?? null,
+    incident: d.incident ?? null,
+    customer: d.account
+      ? {
+          id: d.account.id,
+          clientName: d.account.clientName,
+          companyName: d.account.companyName,
+          circuitId: d.account.circuitId,
+          // Prisma Decimal — coerced here so the client gets a number to
+          // format, not a string that sorts lexically.
+          currentArc: d.account.currentArc === null ? null : Number(d.account.currentArc),
+        }
+      : null,
+    samOwner: d.account?.samOwner
+      ? { id: d.account.samOwner.id, name: d.account.samOwner.name }
+      : null,
+  };
+}
+
+/**
+ * Who may see a degradation that matched no customer.
+ *
+ * FMS sends every ILL degradation it tracks, including circuits SAM does
+ * not hold. Those belong in front of whoever can fix the mapping — the
+ * same people who work the unassigned-customer triage queue — and not in
+ * front of a SAM, for whom it is someone else's circuit at best.
+ */
+function seesUnmatched(role: string): boolean {
+  return role === 'ADMIN' || role === 'ACCOUNTS' || role === 'SUPER_ADMIN_2' ||
+         role === 'SAM_HEAD';
+}
+
+export async function listDegradations(opts: {
+  requester: DashboardRequester;
+  state?: DegradationFilter;
+  accountId?: string;
+  limit?: number;
+}): Promise<{
+  rows: DegradationRow[];
+  counts: { active: number; down: number; unmatched: number; total: number };
+}> {
+  const accountScope = await buildAccountScope(opts.requester);
+
+  // The scope a SAM is allowed to see at all, before any filter chip. An
+  // unmatched degradation has no account to join through, so it is admitted
+  // by role rather than by scope.
+  const visible: Prisma.IllDegradationWhereInput = seesUnmatched(opts.requester.role)
+    ? { OR: [{ account: { is: accountScope } }, { accountId: null }] }
+    : { account: { is: accountScope } };
+
+  const base: Prisma.IllDegradationWhereInput = opts.accountId
+    ? { AND: [visible, { accountId: opts.accountId }] }
+    : visible;
+
+  // Counts come from `base`, never from the filtered query: "3 active" must
+  // not become "1 active" because the Ended chip is selected.
+  const filter: Prisma.IllDegradationWhereInput[] = [base];
+  if (opts.state === 'active') filter.push({ state: 'open' });
+  else if (opts.state === 'down') filter.push({ nowState: 'no_service' });
+  else if (opts.state === 'restored') {
+    filter.push({ state: { not: 'open' }, nowState: { not: 'no_service' } });
+  }
+
+  const [raw, active, down, unmatched, total] = await Promise.all([
+    prisma.illDegradation.findMany({
+      where: { AND: filter },
+      select: SELECT,
+      // 'open' sorts after 'ended' alphabetically, so this is DESC to keep
+      // live rows ahead of resolved ones if `take` ever truncates. Display
+      // order is decided by severity below, not here.
+      orderBy: [{ state: 'desc' }, { degradedSince: 'asc' }],
+      take: opts.limit ?? 500,
+    }),
+    prisma.illDegradation.count({ where: { AND: [base, { state: 'open' }] } }),
+    prisma.illDegradation.count({ where: { AND: [base, { nowState: 'no_service' }] } }),
+    prisma.illDegradation.count({ where: { AND: [base, { accountId: null }] } }),
+    prisma.illDegradation.count({ where: base }),
+  ]);
+
+  const now = Date.now();
+  const rows = raw.map((d) => toRow(d, now)).sort(bySeverity);
+  return { rows, counts: { active, down, unmatched, total } };
+}
+
+/**
+ * Display order, worst first.
+ *
+ * Severity does not follow `state`, and sorting on it gets this exactly
+ * backwards: a customer with NO SERVICE is `state: 'ended'`, because the
+ * degradation ended when their surviving path died. Ordering by state would
+ * put the one customer who is actually down below every customer who is
+ * merely exposed, and below the ones already fixed.
+ *
+ * So: down first, then live degradations longest-exposed first, then
+ * everything resolved, most recent first.
+ */
+function severityRank(r: DegradationRow): number {
+  if (r.nowState === 'no_service') return 0;
+  if (r.state === 'open') return 1;
+  return 2;
+}
+
+function bySeverity(a: DegradationRow, b: DegradationRow): number {
+  const rank = severityRank(a) - severityRank(b);
+  if (rank !== 0) return rank;
+  // Within the live buckets the longest exposure leads; among resolved
+  // ones the most recent is the one still worth reading about.
+  return severityRank(a) === 2
+    ? Date.parse(b.endedAt ?? b.degradedSince) - Date.parse(a.endedAt ?? a.degradedSince)
+    : b.degradedHours - a.degradedHours;
+}
